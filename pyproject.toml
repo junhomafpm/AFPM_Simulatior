@@ -1,0 +1,102 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "afpm-studio"
+version = "0.1.0"
+description = "Real-time 3D simulator for Axial Flux Permanent Magnet (AFPM) motors."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "AFPM-Studio contributors" }]
+keywords = ["afpm", "motor", "fem", "simulink", "pyvista", "qt"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+dependencies = [
+    "PySide6>=6.6",
+    "pyvista>=0.43",
+    "pyvistaqt>=0.11",
+    "vtk>=9.3",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "numba>=0.59",
+    "matplotlib>=3.8",
+    "pyqtgraph>=0.13",
+    "loguru>=0.7",
+    "pydantic>=2.5",
+    "magpylib>=5.0",
+    "scikit-fem>=9.0",
+    "meshio>=5.3",
+    "pygmsh>=7.1",
+    "pandas>=2.1",
+    "h5py>=3.10",
+    "platformdirs>=4.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "pytest-cov>=4.1",
+    "pytest-qt>=4.3",
+    "hypothesis>=6.92",
+    "mypy>=1.8",
+    "ruff>=0.2",
+    "pre-commit>=3.6",
+    "pyinstaller>=6.3",
+]
+docs = ["mkdocs>=1.5", "mkdocs-material>=9.5"]
+gpu = ["cupy-cuda12x>=12.0"]
+femm = ["pyfemm>=0.1.4"]
+
+[project.scripts]
+afpm-studio = "afpm_studio.app:main"
+
+[project.urls]
+Homepage = "https://github.com/your-org/afpm-studio"
+Issues = "https://github.com/your-org/afpm-studio/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["afpm_studio*"]
+
+[tool.setuptools.package-data]
+afpm_studio = ["py.typed"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "B", "UP", "SIM", "PL"]
+ignore = ["PLR0913", "PLR2004", "E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+disallow_untyped_decorators = false
+plugins = []
+
+[[tool.mypy.overrides]]
+module = ["pyvista.*", "pyvistaqt.*", "vtk.*", "magpylib.*", "pygmsh.*", "skfem.*", "numba.*", "pyqtgraph.*", "scipy.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+addopts = "-ra -q --strict-markers"
+testpaths = ["tests"]
+markers = [
+    "slow: marks tests as slow (deselect with -m 'not slow')",
+    "validation: validation-suite tests (cases A-E)",
+    "gui: requires display / Qt event loop",
+]
