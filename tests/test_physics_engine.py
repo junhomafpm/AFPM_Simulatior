@@ -40,7 +40,7 @@ def _run(engine: PhysicsEngine, total_t: float, dt_ui: float = 0.005) -> None:
 
 
 def test_engine_default_state_is_zero(qapp) -> None:
-    eng = PhysicsEngine()
+    eng = PhysicsEngine(threaded=False)
     t, theta_m, omega, T_em, iq, T_ref = eng.state()
     assert t == 0.0
     assert theta_m == 0.0
@@ -52,7 +52,7 @@ def test_engine_default_state_is_zero(qapp) -> None:
 
 def test_engine_spins_up_to_steady_state(qapp) -> None:
     """T_ref / B determines the no-load steady-state angular speed."""
-    eng = PhysicsEngine()
+    eng = PhysicsEngine(threaded=False)
     eng.set_torque_ref(1.0)
     eng.set_inertia(0.01)
     eng.set_viscous(0.05)
@@ -68,7 +68,7 @@ def test_engine_spins_up_to_steady_state(qapp) -> None:
 
 def test_zero_torque_ref_lets_speed_decay(qapp) -> None:
     """Starting from a spinning state with T_ref=0, viscous drag bleeds omega."""
-    eng = PhysicsEngine()
+    eng = PhysicsEngine(threaded=False)
     eng.set_torque_ref(1.0)
     eng.set_inertia(0.01)
     eng.set_viscous(0.05)
@@ -87,7 +87,7 @@ def test_zero_torque_ref_lets_speed_decay(qapp) -> None:
 
 
 def test_higher_load_torque_reduces_steady_speed(qapp) -> None:
-    eng = PhysicsEngine()
+    eng = PhysicsEngine(threaded=False)
     eng.set_torque_ref(1.0)
     eng.set_inertia(0.01)
     eng.set_viscous(0.05)
@@ -104,7 +104,7 @@ def test_higher_load_torque_reduces_steady_speed(qapp) -> None:
 
 
 def test_runtime_inertia_change_preserves_state(qapp) -> None:
-    eng = PhysicsEngine()
+    eng = PhysicsEngine(threaded=False)
     eng.set_torque_ref(1.0)
     eng.set_inertia(0.01)
     eng.set_viscous(0.05)
@@ -119,7 +119,7 @@ def test_runtime_inertia_change_preserves_state(qapp) -> None:
 
 
 def test_theta_m_increases_monotonically_when_spinning(qapp) -> None:
-    eng = PhysicsEngine()
+    eng = PhysicsEngine(threaded=False)
     eng.set_torque_ref(0.8)
     eng.set_inertia(0.01)
     eng.set_viscous(0.05)
@@ -134,10 +134,60 @@ def test_theta_m_increases_monotonically_when_spinning(qapp) -> None:
 
 
 def test_pole_pairs_change_updates_cogging_order(qapp) -> None:
-    eng = PhysicsEngine()
+    eng = PhysicsEngine(threaded=False)
     # internal model is accessed indirectly via behaviour; verify N_lcm path.
     eng.set_slot_count(36)
     eng.set_pole_pairs(6)
     assert eng._model.N_lcm == math.lcm(36, 12)  # noqa: SLF001
     eng.set_pole_pairs(8)
     assert eng._model.N_lcm == math.lcm(36, 16)  # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# Threaded-mode lifecycle
+# ---------------------------------------------------------------------------
+def test_threaded_engine_starts_emits_and_shuts_down_cleanly(qapp) -> None:
+    """Construct on a worker thread, run briefly, shut down with no leak.
+
+    Pumps the test thread's event loop with ``processEvents`` so the
+    auto-queued :sig:`state_changed` deliveries land while the worker
+    thread ticks.
+    """
+    from PySide6.QtCore import QThread
+
+    eng = PhysicsEngine(threaded=True)
+    assert eng._thread is not None              # noqa: SLF001
+    assert eng._thread.isRunning()              # noqa: SLF001
+
+    received: list[tuple[float, ...]] = []
+    eng.state_changed.connect(lambda *args: received.append(args))
+
+    eng.set_torque_ref(0.5)
+    eng.set_inertia(0.01)
+    eng.set_viscous(0.05)
+    eng.start()
+
+    # Let the worker tick for ~250 ms while we pump the main-thread queue
+    # so queued emissions of state_changed land in `received`.
+    for _ in range(25):
+        QThread.msleep(10)
+        qapp.processEvents()
+
+    eng.stop()
+    # Final processEvents to drain any pending stop-side reset emission.
+    qapp.processEvents()
+    eng.shutdown()
+
+    assert not eng._thread.isRunning()          # noqa: SLF001
+    # Worker should have ticked at least a couple of times (33 ms cadence).
+    tick_events = [s for s in received if s[0] > 0.0]
+    assert len(tick_events) >= 2, (
+        f"expected >= 2 ticks while running; got {len(tick_events)}: {tick_events[:3]}"
+    )
+
+
+def test_threaded_engine_shutdown_is_idempotent(qapp) -> None:
+    eng = PhysicsEngine(threaded=True)
+    eng.shutdown()
+    eng.shutdown()  # must not raise on a dead thread
+    assert eng._thread is not None and not eng._thread.isRunning()  # noqa: SLF001

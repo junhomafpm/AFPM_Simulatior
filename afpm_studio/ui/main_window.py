@@ -303,5 +303,7 @@ class MainWindow(QMainWindow):
         self._lbl_fps.setText(f"UI: {fps:5.1f} FPS" if fps else "UI: -- FPS")
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        self._engine.stop()
+        # Stop the timer, quit the worker event loop, and join the thread.
+        # Must run before super().closeEvent destroys our children.
+        self._engine.shutdown()
         super().closeEvent(event)
