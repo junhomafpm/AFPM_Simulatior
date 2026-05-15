@@ -60,6 +60,11 @@ class MainWindow(QMainWindow):
         self._scope_dock = ScopePanelDock(self)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._scope_dock)
 
+        # Push initial geometry params from the tree into the viewport, then
+        # rebuild whenever a geometry parameter changes.
+        self._viewport.show_placeholder(self._param_dock.current_geom_params())
+        self._param_dock.parameter_changed.connect(self._on_param_changed)
+
         # ----- menus / toolbars / statusbar -----------------------------------------
         self._build_menus()
         self._build_toolbar()
@@ -158,7 +163,8 @@ class MainWindow(QMainWindow):
     def _on_new(self) -> None:
         logger.info("New project (defaults loaded).")
         self._param_dock.load_defaults()
-        self._viewport.show_placeholder()
+        self._viewport.stop_rotation()
+        self._viewport.show_placeholder(self._param_dock.current_geom_params())
 
     def _on_open(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -178,15 +184,16 @@ class MainWindow(QMainWindow):
         logger.warning("Export not yet implemented (planned: Step 10).")
 
     def _on_run(self) -> None:
-        logger.warning("Run not yet implemented (planned: Step 8).")
-        self._lbl_status.setText("Run requested (no physics yet)")
+        # Visualisation-only spin until Step 8 brings the real physics loop.
+        self._viewport.start_rotation(rpm=120.0)
+        self._lbl_status.setText("Rotor spinning (visualization, 120 rpm)")
 
     def _on_pause(self) -> None:
-        logger.info("Pause requested.")
+        self._viewport.stop_rotation()
         self._lbl_status.setText("Paused")
 
     def _on_stop(self) -> None:
-        logger.info("Stop requested.")
+        self._viewport.stop_rotation()
         self._lbl_status.setText("Idle")
 
     def _on_validate(self) -> None:
@@ -204,6 +211,16 @@ class MainWindow(QMainWindow):
 
     def _load_preset(self, path: Path) -> None:
         logger.warning("Preset loading not yet implemented (Step 2): {}", path)
+
+    def _on_param_changed(self, path: str, si_value: float) -> None:
+        """React to parameter-tree edits.
+
+        For Step 1 we only rebuild the placeholder geometry if the changed
+        path lives under ``Geometry/...``; Steps 2-8 will route other
+        categories to circuit/material/thermal layers.
+        """
+        if path.startswith("Geometry/"):
+            self._viewport.show_placeholder(self._param_dock.current_geom_params())
 
     # ---------------------------------------------------------------------------
     # Status helpers

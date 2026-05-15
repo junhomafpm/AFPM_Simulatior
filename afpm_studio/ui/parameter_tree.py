@@ -1,8 +1,8 @@
 """Parameter-tree dock.
 
 Implements the left-hand hierarchical parameter editor described in the spec.
-Step 1 populates the tree with the full design-parameter schema (read-only
-defaults). Steps 2+ wire validation, sliders, and live geometry rebuild.
+Step 1 populates the tree with the full design-parameter schema and lets the
+user edit numeric values inline (double-click the *Value* column or press F2).
 
 Each leaf row stores:
 
@@ -10,6 +10,9 @@ Each leaf row stores:
 * a *value* (held internally in SI),
 * a *display unit*,
 * a *tooltip* describing physical meaning and typical range.
+
+When a value changes, :sig:`parameter_changed` fires with the full
+slash-separated path and the new SI value.
 """
 
 from __future__ import annotations
@@ -17,10 +20,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
+from loguru import logger
+from PySide6.QtCore import QModelIndex, Qt, Signal
 from PySide6.QtWidgets import (
     QDockWidget,
     QHeaderView,
+    QStyledItemDelegate,
     QTreeWidget,
     QTreeWidgetItem,
     QWidget,
@@ -45,7 +50,6 @@ class ParamDef:
 
 # ---------------------------------------------------------------------------
 # Default schema. Mirrors PROMPT.md "COMPLETE PARAMETER LIST".
-# Values are *reasonable defaults* for a 15 kW YASA-class AFPM.
 # ---------------------------------------------------------------------------
 def _schema() -> list[ParamDef]:
     return [
@@ -133,10 +137,41 @@ def _schema() -> list[ParamDef]:
     ]
 
 
-class ParameterTreeDock(QDockWidget):
-    """Hierarchical parameter editor (left dock)."""
+# Units to keep as user-domain numbers when SI conversion isn't defined.
+_NON_SI_UNITS = {"-", "", "L/min", "1/K", "T", "V", "us", "kHz"}
 
-    parameter_changed = Signal(str, float)  # full path, SI value
+# Map display-name -> normalized key used by viewport / geometry builders.
+GEOM_KEY_MAP: dict[str, str] = {
+    "Outer diameter D_o": "D_o",
+    "Inner diameter D_i": "D_i",
+    "Axial length L_axial": "L_axial",
+    "Airgap g": "g",
+    "Magnet thickness h_m": "h_m",
+    "Pole-arc ratio alpha_p": "alpha_p",
+    "Pole pairs p": "p_pairs",
+    "Slot count Q_s": "Q",
+}
+
+
+class _ValueColumnDelegate(QStyledItemDelegate):
+    """Restrict editing to column 1 (the Value column)."""
+
+    def createEditor(self, parent, option, index: QModelIndex):  # noqa: N802
+        if index.column() != 1:
+            return None  # disables editing on Name / Unit columns
+        return super().createEditor(parent, option, index)
+
+
+class ParameterTreeDock(QDockWidget):
+    """Hierarchical parameter editor (left dock).
+
+    Signals
+    -------
+    parameter_changed : (path: str, si_value: float)
+        Emitted whenever the user successfully edits a leaf value.
+    """
+
+    parameter_changed = Signal(str, float)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__("Parameters", parent)
@@ -148,27 +183,123 @@ class ParameterTreeDock(QDockWidget):
         self._tree.setHeaderLabels(["Parameter", "Value", "Unit"])
         self._tree.setAlternatingRowColors(True)
         self._tree.setUniformRowHeights(True)
-        self._tree.setEditTriggers(QTreeWidget.EditTrigger.NoEditTriggers)
+        self._tree.setEditTriggers(
+            QTreeWidget.EditTrigger.DoubleClicked
+            | QTreeWidget.EditTrigger.EditKeyPressed
+            | QTreeWidget.EditTrigger.AnyKeyPressed
+        )
+        self._tree.setItemDelegate(_ValueColumnDelegate(self._tree))
+        self._tree.setToolTip(
+            "Double-click the Value column (or press F2) to edit a parameter.\n"
+            "Numeric values only; invalid edits are reverted."
+        )
         self._tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self._tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         self.setWidget(self._tree)
 
+        self._suspend_signals = False
+        self._tree.itemChanged.connect(self._on_item_changed)
+
         self.load_defaults()
 
+    # ---------------------------------------------------------------------------
+    # Population
+    # ---------------------------------------------------------------------------
     def load_defaults(self) -> None:
         """Populate the tree from the canonical default schema."""
-        self._tree.clear()
-        for entry in _schema():
-            self._add_node(self._tree.invisibleRootItem(), entry)
-        self._tree.expandToDepth(0)
+        self._suspend_signals = True
+        try:
+            self._tree.clear()
+            for entry in _schema():
+                self._add_node(self._tree.invisibleRootItem(), entry)
+            self._tree.expandToDepth(0)
+        finally:
+            self._suspend_signals = False
 
     def _add_node(self, parent: QTreeWidgetItem, entry: ParamDef) -> None:
         item = QTreeWidgetItem(parent)
         item.setText(0, entry.name)
+        item.setToolTip(0, entry.tooltip)
         if not entry.children:
             item.setText(1, f"{entry.default_user:g}")
             item.setText(2, entry.unit if entry.unit != "-" else "")
-        item.setToolTip(0, entry.tooltip)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEditable)
+            item.setData(1, Qt.ItemDataRole.UserRole, entry)
         for child in entry.children:
             self._add_node(item, child)
+
+    # ---------------------------------------------------------------------------
+    # Editing
+    # ---------------------------------------------------------------------------
+    def _on_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
+        if self._suspend_signals or column != 1:
+            return
+        entry: ParamDef | None = item.data(1, Qt.ItemDataRole.UserRole)
+        if entry is None:
+            return
+        raw = item.text(1).strip().replace(",", ".")
+        try:
+            new_val = float(raw)
+        except ValueError:
+            logger.warning("Invalid number for {!r}: {!r}; reverting.", entry.name, item.text(1))
+            self._suspend_signals = True
+            try:
+                item.setText(1, f"{entry.default_user:g}")
+            finally:
+                self._suspend_signals = False
+            return
+
+        entry.default_user = new_val
+        path = self._item_path(item)
+        if entry.unit in _NON_SI_UNITS:
+            si_value = new_val
+        else:
+            try:
+                si_value = Quantity.from_user(new_val, entry.unit).si
+            except KeyError:
+                si_value = new_val
+        logger.info("Parameter changed: {} = {:g} {}", path, new_val, entry.unit)
+        self.parameter_changed.emit(path, si_value)
+
+    def _item_path(self, item: QTreeWidgetItem) -> str:
+        parts: list[str] = []
+        cur: QTreeWidgetItem | None = item
+        while cur is not None and cur.parent() is not None:
+            parts.append(cur.text(0))
+            cur = cur.parent()
+        if cur is not None:
+            parts.append(cur.text(0))
+        return "/".join(reversed(parts))
+
+    # ---------------------------------------------------------------------------
+    # Geometry snapshot for viewport
+    # ---------------------------------------------------------------------------
+    def current_geom_params(self) -> dict[str, float]:
+        """Return SI values for geometry-relevant parameters.
+
+        Keys: ``D_o``, ``D_i``, ``L_axial``, ``g``, ``h_m``, ``alpha_p``,
+        ``p_pairs``, ``Q``. Missing or unparseable entries fall back to the
+        schema default.
+        """
+        result: dict[str, float] = {}
+
+        def walk(item: QTreeWidgetItem) -> None:
+            for i in range(item.childCount()):
+                ch = item.child(i)
+                entry: ParamDef | None = ch.data(1, Qt.ItemDataRole.UserRole)
+                if entry is not None and ch.text(0) in GEOM_KEY_MAP:
+                    try:
+                        v = float(ch.text(1))
+                    except ValueError:
+                        v = entry.default_user
+                    if entry.unit not in _NON_SI_UNITS:
+                        try:
+                            v = Quantity.from_user(v, entry.unit).si
+                        except KeyError:
+                            pass
+                    result[GEOM_KEY_MAP[ch.text(0)]] = v
+                walk(ch)
+
+        walk(self._tree.invisibleRootItem())
+        return result
