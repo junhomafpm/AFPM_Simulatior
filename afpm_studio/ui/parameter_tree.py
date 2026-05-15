@@ -404,11 +404,30 @@ class ParameterTreeDock(QDockWidget):
     # ---------------------------------------------------------------------------
     # Topology selector
     # ---------------------------------------------------------------------------
+    @staticmethod
+    def _coerce_topology(data) -> Topology | None:
+        """Robust :class:`Topology` recovery from Qt userData.
+
+        PySide6's QVariant marshalling can downcast a :class:`StrEnum`
+        member to plain ``str`` (observed in PyInstaller-bundled
+        windowed exes). Coerce defensively so the rest of the code can
+        treat the returned value as a real :class:`Topology`.
+        """
+        if data is None:
+            return None
+        if isinstance(data, Topology):
+            return data
+        try:
+            return Topology(str(data))
+        except ValueError:
+            return None
+
     def current_topology(self) -> Topology:
-        return self._topo_combo.currentData()
+        topo = self._coerce_topology(self._topo_combo.currentData())
+        return topo if topo is not None else Topology.YASA
 
     def _on_topology_index_changed(self, idx: int) -> None:
-        topo = self._topo_combo.itemData(idx)
+        topo = self._coerce_topology(self._topo_combo.itemData(idx))
         if topo is not None:
             logger.info("Topology -> {}", topo.value)
             self.topology_changed.emit(topo)

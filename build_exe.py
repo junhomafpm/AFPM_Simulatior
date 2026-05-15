@@ -44,14 +44,54 @@ def _collect_hidden_imports() -> list[str]:
             "vtkmodules.qt",
             "scipy.sparse.csgraph._validation",
             "scipy.special.cython_special",
-            "numba",
         )
+        # numba intentionally absent: it's an optional accel path and
+        # PyInstaller adds heavy LLVM machinery when it sees the import.
+        # Re-add once we genuinely numba-@njit a hot path.
     ]
 
 
 def _collect_collect_all() -> list[str]:
-    """Packages whose data/binaries must be picked up wholesale."""
-    return [f"--collect-all={pkg}" for pkg in ("pyvista", "vtk", "pyvistaqt", "magpylib", "skfem")]
+    """Packages whose data/binaries must be picked up wholesale.
+
+    NOTE: magpylib and skfem are excluded from --collect-all because they
+    are Step-4+ deps and pulling them in transitively dragged PyTorch,
+    OpenCV, and other multi-GB stowaways into the bundle. They will be
+    added back in Step 4 once the FEM solver actually uses them, with
+    proper module-graph hygiene.
+    """
+    return [f"--collect-all={pkg}" for pkg in ("pyvista", "vtk", "pyvistaqt")]
+
+
+def _collect_excludes() -> list[str]:
+    """Packages we never use; PyInstaller's discovery sometimes pulls them.
+
+    Each is a multi-100-MB to multi-GB stowaway when bundled. Excluding
+    them shrinks the one-file exe from ~3 GB to ~300 MB.
+    """
+    return [
+        f"--exclude-module={mod}"
+        for mod in (
+            "torch", "torchvision", "torchaudio",
+            "cv2",
+            "tensorflow", "keras",
+            "sympy",
+            "plotly", "dash",
+            "jupyter", "notebook", "IPython", "ipykernel",
+            "sklearn",
+            "pandas",
+            "dask",
+            "xarray",
+            "statsmodels",
+            "seaborn",
+            "tkinter",       # PyInstaller's tk rthook is heavy; we use Qt only.
+            "test",          # stdlib test package
+            # NOTE: do NOT exclude 'unittest' -- pyvista.testing /
+            # vtkmodules.test reach into it at import time; bundling
+            # without unittest makes the viewport silently fall back
+            # to a placeholder label at startup.
+        )
+    ]
 
 
 def build(debug: bool = False, clean: bool = False) -> int:
@@ -80,6 +120,7 @@ def build(debug: bool = False, clean: bool = False) -> int:
     cmd += _collect_data_args()
     cmd += _collect_hidden_imports()
     cmd += _collect_collect_all()
+    cmd += _collect_excludes()
     cmd += [str(ENTRY)]
 
     print("[build_exe] running:")
