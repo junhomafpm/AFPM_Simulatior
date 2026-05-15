@@ -28,18 +28,28 @@ def _log_dir() -> Path:
 
 
 def configure(level: str = "INFO") -> None:
-    """Configure default sinks. Idempotent: safe to call multiple times."""
+    """Configure default sinks. Idempotent: safe to call multiple times.
+
+    Notes
+    -----
+    PyInstaller's ``--windowed`` mode sets ``sys.stderr`` (and stdout)
+    to ``None`` so there is no console to write to. loguru rejects a
+    ``None`` sink with ``TypeError: Cannot log to objects of type
+    'NoneType'``, so we skip the stderr sink in that case and rely on
+    the rotating-file sink + the Qt status-bar adapter for log output.
+    """
     logger.remove()
-    logger.add(
-        sys.stderr,
-        level=level,
-        colorize=True,
-        format=(
-            "<green>{time:HH:mm:ss.SSS}</green> "
-            "<level>{level: <8}</level> "
-            "<cyan>{name}</cyan>:<cyan>{line}</cyan> - {message}"
-        ),
-    )
+    if sys.stderr is not None:
+        logger.add(
+            sys.stderr,
+            level=level,
+            colorize=True,
+            format=(
+                "<green>{time:HH:mm:ss.SSS}</green> "
+                "<level>{level: <8}</level> "
+                "<cyan>{name}</cyan>:<cyan>{line}</cyan> - {message}"
+            ),
+        )
     logger.add(
         _log_dir() / "afpm-studio.log",
         level="DEBUG",
