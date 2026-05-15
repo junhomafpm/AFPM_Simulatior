@@ -1,9 +1,9 @@
 """Scope-panel dock: oscilloscope-style live waveform viewer.
 
-Step 1 stands up four configurable pyqtgraph channels that already render at
-60 FPS with synthetic placeholder data, so the user sees the panel "working"
-on launch. The ring-buffer feeding mechanism is the same one Step 8 will plug
-the physics thread into via Qt signals.
+Four channels with a configurable signal selector each. Samples are
+pushed externally via :meth:`push_sample` -- the MainWindow forwards
+:sig:`PhysicsEngine.state_changed` here, so plots advance in lock-step
+with the simulated time axis (no synthetic ticker).
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import deque
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QDockWidget,
@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-# pyqtgraph is heavy; import lazily so the rest of the UI still works headless.
 try:
     import pyqtgraph as pg
 
@@ -30,15 +29,18 @@ except Exception:  # pragma: no cover
     _PYQTGRAPH_AVAILABLE = False
 
 
-# Channel names mirror the spec list (Steps 6-8 will populate real signals).
-DEFAULT_CHANNELS = [
-    "i_a", "i_b", "i_c", "i_d", "i_q",
-    "v_a", "v_b", "v_c",
-    "T_em", "omega_m", "theta_e",
-    "lambda_d", "lambda_q",
-    "V_dc",
-    "T_winding", "T_magnet",
-]
+# Signal channels published by the engine. The labels match
+# :class:`afpm_studio.sim.PhysicsEngine.state_changed` arguments where
+# applicable; others are derived (e.g. rpm from omega_m).
+SIGNAL_CHANNELS: dict[str, str] = {
+    "omega_m [rad/s]": "omega",
+    "speed [rpm]":     "rpm",
+    "theta_m [deg]":   "theta_m_deg",
+    "theta_e [deg]":   "theta_e_deg",
+    "T_em [Nm]":       "T_em",
+    "T_ref [Nm]":      "T_ref",
+    "i_q [A]":         "iq",
+}
 
 _BUFFER_LEN = 4096
 
@@ -46,19 +48,25 @@ _BUFFER_LEN = 4096
 class _Channel(QWidget):
     """A single oscilloscope channel: selector + plot."""
 
-    def __init__(self, name: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        default_signal: str,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
-        self._t = deque(maxlen=_BUFFER_LEN)
-        self._y = deque(maxlen=_BUFFER_LEN)
+        self._t: deque[float] = deque(maxlen=_BUFFER_LEN)
+        self._y: deque[float] = deque(maxlen=_BUFFER_LEN)
+        self._selected_key: str = SIGNAL_CHANNELS[default_signal]
 
         v = QVBoxLayout(self)
         v.setContentsMargins(2, 2, 2, 2)
+
         hdr = QHBoxLayout()
-        hdr.addWidget(QLabel(name))
+        hdr.addWidget(QLabel("ch"))
         self._sel = QComboBox()
-        self._sel.addItems(DEFAULT_CHANNELS)
-        if name in DEFAULT_CHANNELS:
-            self._sel.setCurrentText(name)
+        self._sel.addItems(SIGNAL_CHANNELS.keys())
+        self._sel.setCurrentText(default_signal)
+        self._sel.currentTextChanged.connect(self._on_signal_changed)
         hdr.addWidget(self._sel, 1)
         v.addLayout(hdr)
 
@@ -67,17 +75,35 @@ class _Channel(QWidget):
             self._plot.setBackground("#1e1e1e")
             self._plot.showGrid(x=True, y=True, alpha=0.3)
             self._plot.setLabel("bottom", "t", units="s")
-            self._curve = self._plot.plot(pen=pg.mkPen(color=(0, 180, 255), width=1))
+            self._curve = self._plot.plot(
+                pen=pg.mkPen(color=(0, 180, 255), width=1)
+            )
             v.addWidget(self._plot, 1)
         else:  # pragma: no cover
             v.addWidget(QLabel("(pyqtgraph not installed)"))
+
+    @property
+    def selected_key(self) -> str:
+        return self._selected_key
 
     def push(self, t: float, y: float) -> None:
         self._t.append(t)
         self._y.append(y)
         if _PYQTGRAPH_AVAILABLE:
-            self._curve.setData(np.fromiter(self._t, dtype=float),
-                                np.fromiter(self._y, dtype=float))
+            self._curve.setData(
+                np.fromiter(self._t, dtype=float),
+                np.fromiter(self._y, dtype=float),
+            )
+
+    def clear(self) -> None:
+        self._t.clear()
+        self._y.clear()
+        if _PYQTGRAPH_AVAILABLE:
+            self._curve.setData([], [])
+
+    def _on_signal_changed(self, label: str) -> None:
+        self._selected_key = SIGNAL_CHANNELS.get(label, self._selected_key)
+        self.clear()
 
 
 class ScopePanelDock(QDockWidget):
@@ -92,28 +118,26 @@ class ScopePanelDock(QDockWidget):
         layout = QVBoxLayout(host)
         layout.setContentsMargins(4, 4, 4, 4)
 
-        self._channels = [
-            _Channel("i_a", host),
-            _Channel("i_q", host),
-            _Channel("T_em", host),
-            _Channel("omega_m", host),
+        self._channels: list[_Channel] = [
+            _Channel("speed [rpm]", host),
+            _Channel("T_em [Nm]", host),
+            _Channel("i_q [A]", host),
+            _Channel("theta_m [deg]", host),
         ]
         for ch in self._channels:
             layout.addWidget(ch, 1)
 
         self.setWidget(host)
 
-        # Placeholder synthetic feed so the panel isn't empty before Step 8.
-        self._t = 0.0
-        self._timer = QTimer(self)
-        self._timer.setInterval(33)  # ~30 Hz
-        self._timer.timeout.connect(self._tick)
-        self._timer.start()
+    # ---- public API used by MainWindow ------------------------------------
+    def push_sample(self, sample: dict[str, float]) -> None:
+        """Push one engine sample to all 4 channels (each picks its own key)."""
+        t = sample.get("t", 0.0)
+        for ch in self._channels:
+            key = ch.selected_key
+            if key in sample:
+                ch.push(t, sample[key])
 
-    def _tick(self) -> None:
-        self._t += 0.033
-        # Placeholder synthetic signals only (replaced by real data in Step 8).
-        self._channels[0].push(self._t, np.sin(2 * np.pi * 1.0 * self._t))
-        self._channels[1].push(self._t, np.sin(2 * np.pi * 1.0 * self._t - 2 * np.pi / 3))
-        self._channels[2].push(self._t, 0.5 + 0.1 * np.sin(2 * np.pi * 6.0 * self._t))
-        self._channels[3].push(self._t, 314.0 + 5.0 * np.sin(2 * np.pi * 0.5 * self._t))
+    def clear_all(self) -> None:
+        for ch in self._channels:
+            ch.clear()

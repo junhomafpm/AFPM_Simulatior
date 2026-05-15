@@ -107,6 +107,23 @@ def _schema() -> list[ParamDef]:
                 ParamDef("Mu_r", 1.05, "-", "Recoil relative permeability."),
                 ParamDef("alpha_Br", -0.0012, "1/K", "Br temperature coefficient."),
                 ParamDef("Skew angle", 0.0, "deg", "Mechanical magnet skew."),
+                ParamDef("lambda_PM", 0.08, "Wb", "PM flux linkage (per phase, peak)."),
+                ParamDef("T_cog amplitude", 0.05, "Nm", "Peak cogging torque (open-circuit)."),
+                ParamDef("h6 ratio", 0.04, "-", "6th harmonic / mean torque ratio."),
+                ParamDef("h12 ratio", 0.015, "-", "12th harmonic / mean torque ratio."),
+            ],
+        ),
+        ParamDef(
+            "Drive",
+            0,
+            "-",
+            "Live operating point (read by the physics engine).",
+            children=[
+                ParamDef("T_ref", 0.5, "Nm", "Torque reference fed to the outer torque PI."),
+                ParamDef("T_load", 0.0, "Nm", "Mechanical load torque (constant)."),
+                ParamDef("J inertia", 0.01, "kgm2", "Rotor + reduced-load inertia."),
+                ParamDef("B_visc", 0.02, "Nms", "Viscous damping coefficient."),
+                ParamDef("Ripple comp", 0.0, "-", "1 = ripple compensator ON, 0 = OFF."),
             ],
         ),
         ParamDef(
@@ -137,8 +154,11 @@ def _schema() -> list[ParamDef]:
     ]
 
 
-# Units to keep as user-domain numbers when SI conversion isn't defined.
-_NON_SI_UNITS = {"-", "", "L/min", "1/K", "T", "V", "us", "kHz"}
+# Units that are either dimensionless or already SI -- skip Quantity conversion.
+_NON_SI_UNITS = {
+    "-", "", "L/min", "1/K", "T", "V", "us", "kHz",
+    "Wb", "Nm", "Nms", "kgm2",
+}
 
 # Map display-name -> normalized key used by viewport / geometry builders.
 GEOM_KEY_MAP: dict[str, str] = {
@@ -301,3 +321,37 @@ class ParameterTreeDock(QDockWidget):
 
         walk(self._tree.invisibleRootItem())
         return result
+
+    def current_engine_params(self) -> dict[str, float]:
+        """Return SI values for every leaf, keyed by full slash-path.
+
+        :class:`afpm_studio.ui.main_window.MainWindow` uses this snapshot
+        to seed :class:`afpm_studio.sim.PhysicsEngine` at startup and
+        whenever the default schema is reloaded (File -> New).
+        """
+        result: dict[str, float] = {}
+
+        def walk(item: QTreeWidgetItem, parts: list[str]) -> None:
+            for i in range(item.childCount()):
+                ch = item.child(i)
+                ch_parts = [*parts, ch.text(0)]
+                entry: ParamDef | None = ch.data(1, Qt.ItemDataRole.UserRole)
+                if entry is not None:
+                    try:
+                        v = float(ch.text(1))
+                    except ValueError:
+                        v = entry.default_user
+                    if entry.unit not in _NON_SI_UNITS:
+                        with contextlib.suppress(KeyError):
+                            v = Quantity.from_user(v, entry.unit).si
+                    # Skip the leading group separator; use slash path.
+                    result["/".join(ch_parts)] = v
+                walk(ch, ch_parts)
+
+        walk(self._tree.invisibleRootItem(), [])
+        return result
+
+    def pole_pairs(self) -> int:
+        """Convenience: current pole-pair count as an int (default 8)."""
+        params = self.current_geom_params()
+        return max(1, int(round(params.get("p_pairs", 8))))

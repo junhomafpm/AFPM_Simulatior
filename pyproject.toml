@@ -78,7 +78,7 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "B", "UP", "SIM", "PL"]
-# N802/N806: allow uppercase physics symbols (T_em, Kt, B_r, V_dc, ...)
+# N802/N803/N806: allow uppercase physics symbols (T_em, Kt, B_r, V_dc, ...)
 # matching standard electrical-machine textbook notation.
 # PLR0915: long demo / example scripts are OK.
 # PLC0415: Qt/PyVista must be imported lazily (post env-var setup, optional
@@ -86,7 +86,7 @@ select = ["E", "F", "W", "I", "N", "B", "UP", "SIM", "PL"]
 # PLW0603: loguru Qt-sink ID is legitimate module-level state.
 ignore = [
     "PLR0913", "PLR2004", "E501",
-    "N802", "N806", "PLR0915",
+    "N802", "N803", "N806", "PLR0915",
     "PLC0415", "PLW0603",
 ]
 

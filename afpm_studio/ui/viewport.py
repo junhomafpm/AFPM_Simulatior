@@ -20,7 +20,7 @@ import time
 
 import numpy as np
 from loguru import logger
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 
@@ -86,13 +86,11 @@ class ViewportWidget(QWidget):
         self._plotter = None  # type: ignore[assignment]
         self._xray = False
 
-        # Rotor animation state.
+        # Rotor pose state. Absolute mechanical angle in degrees,
+        # accumulated across rebuilds so geometry edits don't snap
+        # the spin while the engine is driving it.
         self._rotor_actors: list = []
-        self._rotation_angle_deg: float = 0.0  # cumulative
-        self._rotation_rpm: float = 0.0
-        self._rot_timer = QTimer(self)
-        self._rot_timer.setInterval(33)  # ~30 Hz visual
-        self._rot_timer.timeout.connect(self._on_rotate_tick)
+        self._rotor_angle_deg: float = 0.0
 
         try:
             self._init_pyvista()
@@ -175,8 +173,8 @@ class ViewportWidget(QWidget):
         import pyvista as pv
 
         # Preserve current rotation so a tree-edit-driven rebuild doesn't
-        # snap the rotor back to zero while animation is running.
-        prev_angle = self._rotation_angle_deg
+        # snap the rotor back to zero while the engine is driving it.
+        prev_angle = self._rotor_angle_deg
 
         self._plotter.clear()
         self._rotor_actors = []
@@ -294,7 +292,7 @@ class ViewportWidget(QWidget):
         if prev_angle:
             for actor in self._rotor_actors:
                 with contextlib.suppress(Exception):
-                    actor.RotateZ(prev_angle)
+                    actor.SetOrientation(0.0, 0.0, prev_angle)
 
         self.reset_camera()
 
@@ -325,40 +323,28 @@ class ViewportWidget(QWidget):
         return self._fps_last
 
     # ---------------------------------------------------------------------------
-    # Rotor animation (visualization only -- decoupled from physics)
+    # Rotor pose -- driven externally by the physics engine.
     # ---------------------------------------------------------------------------
-    def start_rotation(self, rpm: float = 120.0) -> None:
-        """Spin the rotor at *rpm* (visualization speed, not physics)."""
+    def set_rotor_angle(self, theta_deg: float) -> None:
+        """Set absolute mechanical-angle pose of the rotor actors.
+
+        Called by :class:`afpm_studio.ui.main_window.MainWindow` in
+        response to :sig:`PhysicsEngine.state_changed`. The angle is
+        applied as an absolute orientation (not an incremental rotation),
+        so jumps and parameter rebuilds stay deterministic.
+        """
         if self._plotter is None or not self._rotor_actors:
             return
-        self._rotation_rpm = float(rpm)
-        if not self._rot_timer.isActive():
-            self._rot_timer.start()
-        logger.info("Rotor visualization at {:.1f} rpm.", self._rotation_rpm)
-
-    def stop_rotation(self) -> None:
-        if self._rot_timer.isActive():
-            self._rot_timer.stop()
-            logger.info("Rotor stopped (angle={:.1f} deg).", self._rotation_angle_deg)
-
-    def is_rotating(self) -> bool:
-        return self._rot_timer.isActive()
-
-    def set_rotation_speed(self, rpm: float) -> None:
-        self._rotation_rpm = float(rpm)
-
-    def _on_rotate_tick(self) -> None:
-        if self._plotter is None or not self._rotor_actors:
-            return
-        dt = self._rot_timer.interval() / 1000.0
-        delta_deg = self._rotation_rpm * 6.0 * dt  # rpm -> deg/s factor of 6
-        self._rotation_angle_deg = (self._rotation_angle_deg + delta_deg) % 360.0
+        wrapped = theta_deg % 360.0
+        self._rotor_angle_deg = wrapped
         for actor in self._rotor_actors:
-            try:
-                actor.RotateZ(delta_deg)
-            except Exception:
-                continue
+            with contextlib.suppress(Exception):
+                actor.SetOrientation(0.0, 0.0, wrapped)
         self._plotter.render()
+
+    @property
+    def rotor_angle_deg(self) -> float:
+        return self._rotor_angle_deg
 
     # ---------------------------------------------------------------------------
     # Internal

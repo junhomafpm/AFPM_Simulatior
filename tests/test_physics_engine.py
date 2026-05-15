@@ -1,0 +1,143 @@
+"""Regression tests for the live AFPM physics engine.
+
+The engine combines the FOC torque loop, the closed-form AFPM torque
+plant and the rigid-body rotor integrator. These tests exercise the
+pure :meth:`PhysicsEngine.step_for` API (no Qt event loop required)
+to verify:
+
+* the rotor accelerates from rest and tracks a torque reference,
+* the torque loop drives :math:`T_{em}` close to :math:`T^*` at
+  steady state,
+* zero reference torque lets viscous drag bleed the speed down,
+* parameter setters are honoured at runtime without resetting state.
+
+A minimal :class:`QCoreApplication` is created at module scope so the
+:class:`QObject` lifecycle in :class:`PhysicsEngine` is well-defined.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+
+import pytest
+from PySide6.QtCore import QCoreApplication
+
+from afpm_studio.sim import PhysicsEngine
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QCoreApplication.instance() or QCoreApplication(sys.argv)
+    yield app
+
+
+def _run(engine: PhysicsEngine, total_t: float, dt_ui: float = 0.005) -> None:
+    """Advance the engine in UI-tick chunks for *total_t* seconds."""
+    n = max(1, int(round(total_t / dt_ui)))
+    for _ in range(n):
+        engine.step_for(dt_ui)
+
+
+def test_engine_default_state_is_zero(qapp) -> None:
+    eng = PhysicsEngine()
+    t, theta_m, omega, T_em, iq, T_ref = eng.state()
+    assert t == 0.0
+    assert theta_m == 0.0
+    assert omega == 0.0
+    assert T_em == 0.0
+    assert iq == 0.0
+    assert T_ref == pytest.approx(0.5, abs=1e-12)  # default operating point
+
+
+def test_engine_spins_up_to_steady_state(qapp) -> None:
+    """T_ref / B determines the no-load steady-state angular speed."""
+    eng = PhysicsEngine()
+    eng.set_torque_ref(1.0)
+    eng.set_inertia(0.01)
+    eng.set_viscous(0.05)
+    eng.set_load_torque(0.0)
+    # Mechanical time constant J/B = 0.2 s -> run 4 s (>> 5 tau) for steady state.
+    _run(eng, total_t=4.0)
+    _, _, omega, T_em, _, _ = eng.state()
+    omega_target = 1.0 / 0.05  # 20 rad/s
+    assert omega == pytest.approx(omega_target, rel=0.03)
+    # T_em tracks T_ref tightly once at steady state.
+    assert T_em == pytest.approx(1.0, abs=0.05)
+
+
+def test_zero_torque_ref_lets_speed_decay(qapp) -> None:
+    """Starting from a spinning state with T_ref=0, viscous drag bleeds omega."""
+    eng = PhysicsEngine()
+    eng.set_torque_ref(1.0)
+    eng.set_inertia(0.01)
+    eng.set_viscous(0.05)
+    _run(eng, total_t=4.0)
+    _, _, omega_spinning, _, _, _ = eng.state()
+    assert omega_spinning > 5.0
+
+    eng.set_torque_ref(0.0)
+    _run(eng, total_t=4.0)
+    _, _, omega_decayed, T_em, _, _ = eng.state()
+    assert omega_decayed < 0.5 * omega_spinning, (
+        f"viscous drag did not bleed speed: omega={omega_decayed:.3f}"
+    )
+    # At rest with T_ref=0, T_em is roughly zero modulo ripple.
+    assert abs(T_em) < 0.3
+
+
+def test_higher_load_torque_reduces_steady_speed(qapp) -> None:
+    eng = PhysicsEngine()
+    eng.set_torque_ref(1.0)
+    eng.set_inertia(0.01)
+    eng.set_viscous(0.05)
+    eng.set_load_torque(0.0)
+    _run(eng, total_t=4.0)
+    _, _, omega_unloaded, _, _, _ = eng.state()
+
+    eng.set_load_torque(0.5)
+    _run(eng, total_t=4.0)
+    _, _, omega_loaded, _, _, _ = eng.state()
+    # Steady-state: omega = (T_ref - T_load) / B = (1 - 0.5)/0.05 = 10 rad/s
+    assert omega_loaded == pytest.approx(10.0, rel=0.05)
+    assert omega_loaded < omega_unloaded
+
+
+def test_runtime_inertia_change_preserves_state(qapp) -> None:
+    eng = PhysicsEngine()
+    eng.set_torque_ref(1.0)
+    eng.set_inertia(0.01)
+    eng.set_viscous(0.05)
+    _run(eng, total_t=2.0)
+    snap_before = eng.state()
+    eng.set_inertia(0.05)
+    snap_after = eng.state()
+    # Speed/angle/T_em snapshot is unchanged by the parameter swap itself.
+    assert snap_after[1] == snap_before[1]
+    assert snap_after[2] == snap_before[2]
+    assert snap_after[3] == snap_before[3]
+
+
+def test_theta_m_increases_monotonically_when_spinning(qapp) -> None:
+    eng = PhysicsEngine()
+    eng.set_torque_ref(0.8)
+    eng.set_inertia(0.01)
+    eng.set_viscous(0.05)
+    _run(eng, total_t=2.0)
+    _, theta_a, _, _, _, _ = eng.state()
+    _run(eng, total_t=0.5)
+    _, theta_b, _, _, _, _ = eng.state()
+    assert theta_b > theta_a
+    # And the magnitude is consistent with omega ~ 16 rad/s over 0.5 s.
+    delta = theta_b - theta_a
+    assert 5.0 < delta < 12.0, f"unexpected theta delta {delta:.2f} rad / 0.5 s"
+
+
+def test_pole_pairs_change_updates_cogging_order(qapp) -> None:
+    eng = PhysicsEngine()
+    # internal model is accessed indirectly via behaviour; verify N_lcm path.
+    eng.set_slot_count(36)
+    eng.set_pole_pairs(6)
+    assert eng._model.N_lcm == math.lcm(36, 12)  # noqa: SLF001
+    eng.set_pole_pairs(8)
+    assert eng._model.N_lcm == math.lcm(36, 16)  # noqa: SLF001

@@ -1,23 +1,8 @@
-"""Top-level Qt main window for AFPM-Studio.
-
-Layout (Step 1 scaffold)::
-
-    +-----------------------------------------------------------+
-    | Menu | Toolbar (New Open Save Run Pause Export)           |
-    +---------------+---------------------------+---------------+
-    | Parameter     |                           | Scope panel   |
-    | tree (left    |     3D viewport           | (right dock)  |
-    |  dock)        |     (PyVistaQt)           |               |
-    +---------------+---------------------------+---------------+
-    | Status bar: Sim status | FPS | physics step Hz           |
-    +-----------------------------------------------------------+
-
-All three docks are floatable and re-arrangeable. The 3D viewport is the
-central widget. Steps 2-10 plug their behavior into the slots stubbed here.
-"""
+"""Top-level Qt main window for AFPM-Studio."""
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from loguru import logger
@@ -35,13 +20,33 @@ from PySide6.QtWidgets import (
 
 from .. import __version__
 from ..logging_config import attach_qt_sink
+from ..sim import PhysicsEngine
 from .parameter_tree import ParameterTreeDock
 from .scope_panel import ScopePanelDock
 from .viewport import ViewportWidget
 
+_RAD_TO_DEG = 180.0 / math.pi
+_RAD_S_TO_RPM = 60.0 / (2.0 * math.pi)
+
+
+# Map parameter-tree slash-paths -> PhysicsEngine setter method names.
+# Editing any of these in the tree retunes the live simulation.
+_ENGINE_SETTERS: dict[str, str] = {
+    "Geometry/Pole pairs p":           "set_pole_pairs",
+    "Geometry/Slot count Q_s":         "set_slot_count",
+    "Magnet/lambda_PM":                "set_lambda_pm",
+    "Magnet/T_cog amplitude":          "set_cogging_amp",
+    "Magnet/h6 ratio":                 "set_h6_ratio",
+    "Magnet/h12 ratio":                "set_h12_ratio",
+    "Drive/T_ref":                     "set_torque_ref",
+    "Drive/T_load":                    "set_load_torque",
+    "Drive/J inertia":                 "set_inertia",
+    "Drive/B_visc":                    "set_viscous",
+}
+
 
 class MainWindow(QMainWindow):
-    """Top-level window. Owns docks, toolbar, status bar, viewport."""
+    """Top-level window. Owns docks, toolbar, status bar, viewport, engine."""
 
     def __init__(self, preset_path: str | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -64,6 +69,12 @@ class MainWindow(QMainWindow):
         self._viewport.show_placeholder(self._param_dock.current_geom_params())
         self._param_dock.parameter_changed.connect(self._on_param_changed)
 
+        # ----- physics engine -------------------------------------------------------
+        self._engine = PhysicsEngine(self)
+        # Seed engine with current tree values so the live state matches the UI.
+        self._push_initial_params_to_engine()
+        self._engine.state_changed.connect(self._on_engine_state)
+
         # ----- menus / toolbars / statusbar -----------------------------------------
         self._build_menus()
         self._build_toolbar()
@@ -72,7 +83,7 @@ class MainWindow(QMainWindow):
         # Route loguru INFO+ into the status bar.
         attach_qt_sink(self._on_log_message, level="INFO")
 
-        # FPS / physics counters refresh.
+        # FPS counter refresh.
         self._fps_timer = QTimer(self)
         self._fps_timer.setInterval(500)
         self._fps_timer.timeout.connect(self._refresh_counters)
@@ -102,6 +113,9 @@ class MainWindow(QMainWindow):
         sim_menu.addAction(self._mk_action("&Run", self._on_run, "F5"))
         sim_menu.addAction(self._mk_action("&Pause", self._on_pause, "F6"))
         sim_menu.addAction(self._mk_action("&Stop", self._on_stop, "F7"))
+        sim_menu.addSeparator()
+        sim_menu.addAction(self._mk_action(
+            "Toggle Ripple Compensator", self._on_toggle_ripple, "Ctrl+R"))
         sim_menu.addSeparator()
         sim_menu.addAction(self._mk_action("Run &Validation Suite", self._on_validate))
 
@@ -135,11 +149,13 @@ class MainWindow(QMainWindow):
         sb = QStatusBar(self)
         self.setStatusBar(sb)
         self._lbl_status = QLabel("Idle")
+        self._lbl_speed = QLabel("ω: 0 rpm")
+        self._lbl_torque = QLabel("T_em: 0.00 Nm")
         self._lbl_fps = QLabel("UI: -- FPS")
-        self._lbl_phys = QLabel("Physics: -- Hz")
         sb.addWidget(self._lbl_status, 1)
+        sb.addPermanentWidget(self._lbl_speed)
+        sb.addPermanentWidget(self._lbl_torque)
         sb.addPermanentWidget(self._lbl_fps)
-        sb.addPermanentWidget(self._lbl_phys)
 
     def _mk_action(
         self,
@@ -157,13 +173,55 @@ class MainWindow(QMainWindow):
         return act
 
     # ---------------------------------------------------------------------------
-    # Slots: most are placeholders for Steps 2-10.
+    # Engine wiring
+    # ---------------------------------------------------------------------------
+    def _push_initial_params_to_engine(self) -> None:
+        """Seed the engine from the parameter tree's current state."""
+        snapshot = self._param_dock.current_engine_params()
+        for path, setter_name in _ENGINE_SETTERS.items():
+            if path in snapshot:
+                getattr(self._engine, setter_name)(snapshot[path])
+
+    def _on_engine_state(
+        self,
+        t: float,
+        theta_m: float,
+        omega_m: float,
+        T_em: float,
+        iq: float,
+        T_ref: float,
+    ) -> None:
+        """Receive a state snapshot from the physics engine."""
+        theta_deg = (theta_m * _RAD_TO_DEG) % 360.0
+        rpm = omega_m * _RAD_S_TO_RPM
+        # Drive the 3D viewport at the engine's mechanical angle.
+        self._viewport.set_rotor_angle(theta_deg)
+        # Feed scope channels.
+        sample = {
+            "t": t,
+            "theta_m_deg": theta_deg,
+            "theta_e_deg": (theta_deg * self._param_dock.pole_pairs()) % 360.0,
+            "omega": omega_m,
+            "rpm": rpm,
+            "T_em": T_em,
+            "T_ref": T_ref,
+            "iq": iq,
+        }
+        self._scope_dock.push_sample(sample)
+        # Status bar live readouts.
+        self._lbl_speed.setText(f"ω: {rpm:7.1f} rpm")
+        self._lbl_torque.setText(f"T_em: {T_em:+6.3f} Nm")
+
+    # ---------------------------------------------------------------------------
+    # Slots
     # ---------------------------------------------------------------------------
     def _on_new(self) -> None:
         logger.info("New project (defaults loaded).")
+        self._engine.stop()
+        self._scope_dock.clear_all()
         self._param_dock.load_defaults()
-        self._viewport.stop_rotation()
         self._viewport.show_placeholder(self._param_dock.current_geom_params())
+        self._push_initial_params_to_engine()
 
     def _on_open(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -183,17 +241,29 @@ class MainWindow(QMainWindow):
         logger.warning("Export not yet implemented (planned: Step 10).")
 
     def _on_run(self) -> None:
-        # Visualisation-only spin until Step 8 brings the real physics loop.
-        self._viewport.start_rotation(rpm=120.0)
-        self._lbl_status.setText("Rotor spinning (visualization, 120 rpm)")
+        self._engine.start()
+        self._lbl_status.setText("Running (live physics)")
+        logger.info("Physics engine started.")
 
     def _on_pause(self) -> None:
-        self._viewport.stop_rotation()
+        self._engine.pause()
         self._lbl_status.setText("Paused")
+        logger.info("Physics engine paused.")
 
     def _on_stop(self) -> None:
-        self._viewport.stop_rotation()
+        self._engine.stop()
+        self._scope_dock.clear_all()
         self._lbl_status.setText("Idle")
+        logger.info("Physics engine stopped.")
+
+    def _on_toggle_ripple(self) -> None:
+        loop = self._engine._loop  # noqa: SLF001 -- intentional, no public toggle yet
+        new_state = not (loop.ripple is not None and loop.ripple.enabled)
+        self._engine.set_ripple_enabled(new_state)
+        self._lbl_status.setText(
+            f"Ripple compensator {'ON' if new_state else 'OFF'}"
+        )
+        logger.info("Ripple compensator {}", "ON" if new_state else "OFF")
 
     def _on_validate(self) -> None:
         logger.warning("Validation suite not yet implemented (planned: Step 10).")
@@ -204,33 +274,34 @@ class MainWindow(QMainWindow):
             "About AFPM-Studio",
             f"<b>AFPM-Studio</b> v{__version__}<br><br>"
             "Real-time 3D simulator for axial-flux permanent-magnet motors.<br>"
-            "Step 1 scaffold: UI shell + dependency wiring.<br><br>"
-            "Steps 2-10 (geometry, FEM, circuit, thermal, packaging) are pending.",
+            "Step 1.7: Qt UI + FOC controller + analytical AFPM physics.<br><br>"
+            "Steps 4-10 (FEM, full circuit, thermal, packaging) are pending.",
         )
 
     def _load_preset(self, path: Path) -> None:
         logger.warning("Preset loading not yet implemented (Step 2): {}", path)
 
     def _on_param_changed(self, path: str, si_value: float) -> None:
-        """React to parameter-tree edits.
-
-        For Step 1 we only rebuild the placeholder geometry if the changed
-        path lives under ``Geometry/...``; Steps 2-8 will route other
-        categories to circuit/material/thermal layers.
-        """
+        """React to parameter-tree edits."""
+        # Geometry edits rebuild the placeholder mesh.
         if path.startswith("Geometry/"):
             self._viewport.show_placeholder(self._param_dock.current_geom_params())
+        # Any path mapped in _ENGINE_SETTERS retunes the live sim.
+        setter_name = _ENGINE_SETTERS.get(path)
+        if setter_name is not None:
+            getattr(self._engine, setter_name)(si_value)
+            logger.debug("Engine.{}({:g})", setter_name, si_value)
 
     # ---------------------------------------------------------------------------
     # Status helpers
     # ---------------------------------------------------------------------------
     def _on_log_message(self, msg: str) -> None:
-        # loguru calls this from arbitrary threads; Qt label updates must be
-        # main-thread. setText is thread-safe in practice for short strings,
-        # but use a single-shot timer for safety.
         QTimer.singleShot(0, lambda: self._lbl_status.setText(msg))
 
     def _refresh_counters(self) -> None:
         fps = self._viewport.last_fps()
         self._lbl_fps.setText(f"UI: {fps:5.1f} FPS" if fps else "UI: -- FPS")
-        self._lbl_phys.setText("Physics: idle")  # populated once Step 8 lands.
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._engine.stop()
+        super().closeEvent(event)
