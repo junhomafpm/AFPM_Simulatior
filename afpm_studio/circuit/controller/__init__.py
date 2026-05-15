@@ -1,19 +1,13 @@
-"""Drive controllers.
+"""FOC-class controllers.
 
-Step-1.5 (pre-Step-6) scaffold:
+The :mod:`afpm_studio.circuit.controller.foc` subpackage holds the pieces
+intended for Step 6's field-oriented control loop. They are built here as
+Step-6 pre-work so the algorithms (and their pytest coverage) are locked
+in before real Maxwell-stress / observer torque sources arrive in Step 5.
 
-* :class:`PI` -- discrete proportional-integral with back-calculation
-  anti-windup. Will be reused by the Step-6 outer torque loop and inner
-  d/q current loops.
-* :class:`HarmonicCompensator`, :class:`RippleCompensator` -- torque-
-  ripple compensation in the synchronous frame. Built ahead of Steps 4-6
-  so the algorithm is locked-in and pytest-covered before real FEM /
-  Maxwell-stress torque measurements arrive.
+A torque observer slot is reserved in
+:mod:`afpm_studio.circuit.observer` for the Step-6 estimator that will
+replace the analytical torque source used in the pre-work tests.
 """
 
 from __future__ import annotations
-
-from .pi import PI
-from .ripple_compensator import HarmonicCompensator, RippleCompensator
-
-__all__ = ["PI", "HarmonicCompensator", "RippleCompensator"]

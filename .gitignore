@@ -55,3 +55,8 @@ dist/
 # Logs
 *.log
 logs/
+
+# Demo / example output artifacts (regenerated on each run)
+examples/*.png
+examples/*.csv
+

@@ -17,8 +17,8 @@ slash-separated path and the new SI value.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
-from typing import Optional
 
 from loguru import logger
 from PySide6.QtCore import QModelIndex, Qt, Signal
@@ -42,7 +42,7 @@ class ParamDef:
     default_user: float
     unit: str
     tooltip: str = ""
-    children: list["ParamDef"] = field(default_factory=list)
+    children: list[ParamDef] = field(default_factory=list)
 
     def as_quantity(self) -> Quantity:
         return Quantity.from_user(self.default_user, self.unit)
@@ -173,7 +173,7 @@ class ParameterTreeDock(QDockWidget):
 
     parameter_changed = Signal(str, float)
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__("Parameters", parent)
         self.setObjectName("ParameterTreeDock")
         self.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
@@ -294,10 +294,8 @@ class ParameterTreeDock(QDockWidget):
                     except ValueError:
                         v = entry.default_user
                     if entry.unit not in _NON_SI_UNITS:
-                        try:
+                        with contextlib.suppress(KeyError):
                             v = Quantity.from_user(v, entry.unit).si
-                        except KeyError:
-                            pass
                     result[GEOM_KEY_MAP[ch.text(0)]] = v
                 walk(ch)
 

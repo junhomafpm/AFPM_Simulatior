@@ -10,9 +10,10 @@ A Qt status-bar adapter can be attached at runtime via :func:`attach_qt_sink`.
 
 from __future__ import annotations
 
+import contextlib
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from loguru import logger
 from platformdirs import user_log_dir
@@ -60,10 +61,8 @@ def attach_qt_sink(emit_to_statusbar: Callable[[str], None], level: str = "INFO"
     """
     global _QT_SINK_ID
     if _QT_SINK_ID is not None:
-        try:
+        with contextlib.suppress(ValueError):
             logger.remove(_QT_SINK_ID)
-        except ValueError:
-            pass
     _QT_SINK_ID = logger.add(
         lambda msg: emit_to_statusbar(msg.record["message"]),
         level=level,

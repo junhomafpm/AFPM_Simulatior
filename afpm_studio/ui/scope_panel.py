@@ -9,7 +9,6 @@ the physics thread into via Qt signals.
 from __future__ import annotations
 
 from collections import deque
-from typing import Optional
 
 import numpy as np
 from PySide6.QtCore import Qt, QTimer
@@ -47,7 +46,7 @@ _BUFFER_LEN = 4096
 class _Channel(QWidget):
     """A single oscilloscope channel: selector + plot."""
 
-    def __init__(self, name: str, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, name: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._t = deque(maxlen=_BUFFER_LEN)
         self._y = deque(maxlen=_BUFFER_LEN)
@@ -84,7 +83,7 @@ class _Channel(QWidget):
 class ScopePanelDock(QDockWidget):
     """Right-side dockable scope panel with 4 channels."""
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__("Scope", parent)
         self.setObjectName("ScopePanelDock")
         self.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)

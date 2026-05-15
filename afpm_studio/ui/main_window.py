@@ -19,7 +19,6 @@ central widget. Steps 2-10 plug their behavior into the slots stubbed here.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
 
 from loguru import logger
 from PySide6.QtCore import Qt, QTimer
@@ -44,7 +43,7 @@ from .viewport import ViewportWidget
 class MainWindow(QMainWindow):
     """Top-level window. Owns docks, toolbar, status bar, viewport."""
 
-    def __init__(self, preset_path: Optional[str] = None, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, preset_path: str | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"AFPM-Studio  v{__version__}")
         self.resize(1600, 1000)

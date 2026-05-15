@@ -14,12 +14,16 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from typing import Sequence
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
 from . import __version__
 from .logging_config import configure as configure_logging
+
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QApplication
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -54,7 +58,7 @@ def _configure_hi_dpi() -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 
-def _apply_dark_palette(app: "QApplication") -> None:  # type: ignore[name-defined]
+def _apply_dark_palette(app: QApplication) -> None:
     """Apply a dark Fusion palette to the QApplication."""
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QColor, QPalette

@@ -15,8 +15,8 @@ VTK are missing or the OpenGL context cannot be created — this keeps `python
 
 from __future__ import annotations
 
+import contextlib
 import time
-from typing import Optional
 
 import numpy as np
 from loguru import logger
@@ -75,7 +75,7 @@ def _annular_sector(
 class ViewportWidget(QWidget):
     """Central 3D viewport. Wraps a pyvistaqt QtInteractor when available."""
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -121,10 +121,8 @@ class ViewportWidget(QWidget):
         self.show_placeholder()
 
         # Hook a render-complete callback for crude FPS estimation.
-        try:
+        with contextlib.suppress(Exception):
             self._plotter.iren.add_observer("EndEvent", self._on_render_end)  # type: ignore[attr-defined]
-        except Exception:
-            pass
 
         logger.info("PyVista viewport initialized.")
 
@@ -160,7 +158,7 @@ class ViewportWidget(QWidget):
         self._plotter.render()
         logger.debug("X-ray mode: {}", self._xray)
 
-    def show_placeholder(self, params: Optional[dict] = None) -> None:
+    def show_placeholder(self, params: dict | None = None) -> None:
         """Replace scene contents with an exposed-internal AFPM stand-in.
 
         Parameters
@@ -295,10 +293,8 @@ class ViewportWidget(QWidget):
         # the rotor visually.
         if prev_angle:
             for actor in self._rotor_actors:
-                try:
+                with contextlib.suppress(Exception):
                     actor.RotateZ(prev_angle)
-                except Exception:
-                    pass
 
         self.reset_camera()
 
@@ -381,8 +377,6 @@ class ViewportWidget(QWidget):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if self._plotter is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._plotter.close()
-            except Exception:
-                pass
         super().closeEvent(event)

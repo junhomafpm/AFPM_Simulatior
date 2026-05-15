@@ -1,21 +1,23 @@
-"""Closed-form AFPM torque model -- pytest fixture only.
-
-Generates a synthetic instantaneous electromagnetic torque
+"""Closed-form AFPM torque source -- pytest fixture only.
 
 .. math::
-    T_e(\\theta_e, \\theta_m, i_q) =
-        \\tfrac{3}{2}\\, p\\, \\lambda_{PM}\\, i_q
-        \\left[\\,1 + a_6 \\cos(6\\theta_e + \\varphi_6)
-                 + a_{12}\\cos(12\\theta_e + \\varphi_{12})\\,\\right]
+    T_e(i_q, \\theta_e, \\theta_m)
+        = K_t i_q
+        + K_t i_q \\big[a_6 \\cos(6 \\theta_e) + a_{12} \\cos(12 \\theta_e)\\big]
         + T_{\\mathrm{cog}}\\sin(N_c \\theta_m)
 
-where :math:`a_h` model the rotor-MMF / slotting interaction harmonics
-[Pyr14]_ and :math:`N_c = \\mathrm{lcm}(Q_s, 2p)` is the dominant cogging
-order.
+where :math:`K_t = \\tfrac{3}{2} p \\lambda_{PM}` is the linearised
+torque constant and :math:`N_c = \\mathrm{lcm}(Q_s, 2p)` is the dominant
+cogging order. The :math:`a_h` factors model rotor-MMF / slotting
+interaction harmonics [Pyr14]_.
 
 This is **not** an FEM solver. Its only purpose is to give the harmonic
-ripple compensator a controllable, repeatable plant to be exercised by
-pytest before Steps 4-6 land.
+ripple compensator a controllable, repeatable plant before Steps 4-6.
+
+References
+----------
+.. [Pyr14] J. Pyrhonen, T. Jokinen, V. Hrabovcova, *Design of Rotating
+   Electrical Machines*, 2nd ed., Wiley, 2014, ch. 7.
 """
 
 from __future__ import annotations
@@ -24,36 +26,28 @@ import math
 from dataclasses import dataclass
 
 
-@dataclass(slots=True)
+@dataclass
 class AnalyticalAFPM:
-    """Minimal closed-form AFPM torque source. See module docstring for symbols."""
+    """Closed-form AFPM torque source (see module docstring for symbols)."""
 
-    p_pairs: int = 8
+    p: int = 8
     lambda_pm: float = 0.08
-    a6: float = 0.05
-    a12: float = 0.02
-    phi6: float = 0.0
-    phi12: float = 0.0
-    T_cog_amp: float = 0.0
-    N_cog: int = 48
+    h6_ratio: float = 0.04
+    h12_ratio: float = 0.015
+    T_cog_amp: float = 0.05
+    N_lcm: int = 48
 
-    def mean_torque_per_amp(self) -> float:
-        """:math:`K_t = \\tfrac{3}{2} p \\lambda_{PM}` -- the linearised constant."""
-        return 1.5 * self.p_pairs * self.lambda_pm
+    @property
+    def Kt(self) -> float:
+        """Linearised torque-per-amp :math:`K_t = \\tfrac{3}{2} p \\lambda_{PM}`."""
+        return 1.5 * self.p * self.lambda_pm
 
-    def torque(self, theta_e: float, theta_m: float, i_q: float) -> float:
+    def torque(self, iq: float, theta_e: float, theta_m: float) -> float:
         """Instantaneous electromagnetic torque at the operating point."""
-        kt = self.mean_torque_per_amp()
-        ripple = (
-            1.0
-            + self.a6 * math.cos(6.0 * theta_e + self.phi6)
-            + self.a12 * math.cos(12.0 * theta_e + self.phi12)
+        T_main = self.Kt * iq
+        T_h = T_main * (
+            self.h6_ratio * math.cos(6.0 * theta_e)
+            + self.h12_ratio * math.cos(12.0 * theta_e)
         )
-        t_em = kt * i_q * ripple
-        t_cog = self.T_cog_amp * math.sin(self.N_cog * theta_m)
-        return t_em + t_cog
-
-
-def iq_for_torque(model: AnalyticalAFPM, t_ref: float) -> float:
-    """Solve the mean torque-per-amp equation for :math:`i_q^*`."""
-    return t_ref / model.mean_torque_per_amp()
+        T_cog = self.T_cog_amp * math.sin(self.N_lcm * theta_m)
+        return T_main + T_h + T_cog
