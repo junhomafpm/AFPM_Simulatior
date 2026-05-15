@@ -1,0 +1,17 @@
+{
+  "topology": "torus_ns",
+  "D_o": 0.200,
+  "D_i": 0.110,
+  "L_axial": 0.050,
+  "g": 0.001,
+  "h_m": 0.005,
+  "p_pairs": 6,
+  "Q_s": 18,
+  "alpha_p": 0.80,
+  "Br": 1.28,
+  "lambda_PM": 0.055,
+  "h_yoke": 0.006,
+  "h_rotor_back": 0.005,
+  "D_shaft": 0.025,
+  "tooth_fill": 0.55
+}

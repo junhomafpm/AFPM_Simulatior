@@ -86,7 +86,7 @@ select = ["E", "F", "W", "I", "N", "B", "UP", "SIM", "PL"]
 # PLW0603: loguru Qt-sink ID is legitimate module-level state.
 ignore = [
     "PLR0913", "PLR2004", "E501",
-    "N802", "N803", "N806", "PLR0915",
+    "N802", "N803", "N806", "N815", "PLR0915",
     "PLC0415", "PLW0603",
 ]
 

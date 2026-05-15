@@ -1,16 +1,18 @@
 """Embedded PyVista 3D viewport widget.
 
-Step 1 responsibilities:
+Responsibilities (post Step 2):
 
 * Provide a Qt widget that hosts a VTK render window via :mod:`pyvistaqt`.
-* Show a placeholder scene (axes + a stand-in AFPM stack) so the user can
-  immediately see something on launch.
-* Expose hooks (:meth:`set_mesh`, :meth:`overlay_scalar`, :meth:`reset_camera`,
-  :meth:`toggle_xray`) that Steps 2-8 wire to real geometry / fields.
+* Accept a :class:`afpm_studio.geometry.GeometryBundle` and render its
+  named meshes with the standard colour map. Track which actors belong
+  to the rotor so :meth:`set_rotor_angle` can pose them as one rigid
+  body in response to the physics engine.
+* Gracefully degrade to a static placeholder label when PyVista / VTK
+  are missing or the OpenGL context cannot be created -- keeps
+  ``python -m afpm_studio`` runnable in CI / headless environments.
 
-The widget gracefully degrades to a static placeholder label when PyVista /
-VTK are missing or the OpenGL context cannot be created — this keeps `python
--m afpm_studio` runnable in CI / headless environments.
+Steps 3-8 will plug field-overlay scalars, streamlines, slot-Bezier
+gizmos and click-to-probe through the same actor inventory.
 """
 
 from __future__ import annotations
@@ -18,58 +20,17 @@ from __future__ import annotations
 import contextlib
 import time
 
-import numpy as np
 from loguru import logger
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
-
-def _annular_sector(
-    r_in: float,
-    r_out: float,
-    t0: float,
-    t1: float,
-    z0: float,
-    z1: float,
-    n_arc: int = 28,
-):
-    """Closed solid annular sector between two radii, two angles, two heights.
-
-    Returns a :class:`pyvista.PolyData` with explicit quad faces for both
-    end-caps, the outer and inner side walls, and the two radial side walls.
-    Robust for non-convex annular shapes (does not rely on VTK's polygon
-    triangulator).
-    """
-    import pyvista as pv
-
-    n = n_arc + 1
-    thetas = np.linspace(t0, t1, n)
-    cos_t, sin_t = np.cos(thetas), np.sin(thetas)
-
-    pts = np.zeros((4 * n, 3), dtype=float)
-    pts[0:n, 0] = r_out * cos_t
-    pts[0:n, 1] = r_out * sin_t
-    pts[0:n, 2] = z0
-    pts[n:2 * n, 0] = r_in * cos_t
-    pts[n:2 * n, 1] = r_in * sin_t
-    pts[n:2 * n, 2] = z0
-    pts[2 * n:3 * n, 0] = r_out * cos_t
-    pts[2 * n:3 * n, 1] = r_out * sin_t
-    pts[2 * n:3 * n, 2] = z1
-    pts[3 * n:4 * n, 0] = r_in * cos_t
-    pts[3 * n:4 * n, 1] = r_in * sin_t
-    pts[3 * n:4 * n, 2] = z1
-
-    faces: list[int] = []
-    for i in range(n - 1):
-        faces.extend([4, i + 1, i, n + i, n + i + 1])                       # bottom (-z)
-        faces.extend([4, 2 * n + i, 2 * n + i + 1, 3 * n + i + 1, 3 * n + i])  # top (+z)
-        faces.extend([4, i, i + 1, 2 * n + i + 1, 2 * n + i])               # outer wall
-        faces.extend([4, n + i + 1, n + i, 3 * n + i, 3 * n + i + 1])       # inner wall
-    faces.extend([4, 0, 2 * n, 3 * n, n])                                    # radial end @ t0
-    faces.extend([4, n - 1, 2 * n - 1, 4 * n - 1, 3 * n - 1])                # radial end @ t1
-
-    return pv.PolyData(pts, faces=np.array(faces, dtype=np.int64))
+from ..geometry import (
+    COLORS,
+    AFPMConfig,
+    GeometryBundle,
+    Topology,
+    build_geometry,
+)
 
 
 class ViewportWidget(QWidget):
@@ -116,9 +77,9 @@ class ViewportWidget(QWidget):
         self._plotter.add_axes(interactive=False, line_width=2)
         self._plotter.camera_position = "iso"
 
-        self.show_placeholder()
+        # Boot with a default YASA stand-in so the user sees something.
+        self.show_geometry(build_geometry(AFPMConfig()))
 
-        # Hook a render-complete callback for crude FPS estimation.
         with contextlib.suppress(Exception):
             self._plotter.iren.add_observer("EndEvent", self._on_render_end)  # type: ignore[attr-defined]
 
@@ -135,7 +96,7 @@ class ViewportWidget(QWidget):
         self._layout.addWidget(lbl)
 
     # ---------------------------------------------------------------------------
-    # Public API used by MainWindow / Steps 2-8
+    # Public API
     # ---------------------------------------------------------------------------
     def reset_camera(self) -> None:
         if self._plotter is None:
@@ -149,146 +110,40 @@ class ViewportWidget(QWidget):
             return
         self._xray = not self._xray
         for actor in self._plotter.renderer.actors.values():
-            try:
+            with contextlib.suppress(Exception):
                 actor.GetProperty().SetOpacity(0.35 if self._xray else 1.0)
-            except Exception:  # actor lacks property
-                continue
         self._plotter.render()
         logger.debug("X-ray mode: {}", self._xray)
 
-    def show_placeholder(self, params: dict | None = None) -> None:
-        """Replace scene contents with an exposed-internal AFPM stand-in.
+    def show_geometry(self, bundle: GeometryBundle) -> None:
+        """Render *bundle*'s named meshes, capturing rotor actors.
 
-        Parameters
-        ----------
-        params : dict, optional
-            Geometry overrides in SI units. Recognised keys: ``D_o`` (outer
-            diameter), ``D_i`` (inner diameter), ``L_axial``, ``g`` (airgap),
-            ``h_m`` (magnet thickness), ``alpha_p`` (pole-arc ratio),
-            ``p_pairs`` (pole pairs), ``Q`` (slot count). Missing keys fall
-            back to the canonical default values.
+        Preserves the current rotor angle so a parameter edit during a
+        running simulation doesn't snap the rotor back to zero.
         """
         if self._plotter is None:
             return
-        import pyvista as pv
 
-        # Preserve current rotation so a tree-edit-driven rebuild doesn't
-        # snap the rotor back to zero while the engine is driving it.
         prev_angle = self._rotor_angle_deg
-
         self._plotter.clear()
         self._rotor_actors = []
         self._plotter.add_axes(interactive=False, line_width=2)
 
-        # ----- pull params (SI) -------------------------------------------------
-        p = params or {}
-        D_o = float(p.get("D_o", 0.240))
-        D_i = float(p.get("D_i", 0.150))
-        L_axial = float(p.get("L_axial", 0.040))
-        airgap_real = float(p.get("g", 0.001))
-        h_m = float(p.get("h_m", 0.006))
-        alpha_p = float(p.get("alpha_p", 0.78))
-        p_pairs = max(1, int(round(p.get("p_pairs", 8))))
-        Q = max(3, int(round(p.get("Q", 24))))
-
-        # ----- visual dimensions ------------------------------------------------
-        R_OUT = D_o / 2.0
-        R_IN = D_i / 2.0
-        if R_IN >= R_OUT:
-            R_IN = R_OUT * 0.5
-        SHAFT_R = min(R_IN * 0.5, 0.020)
-
-        # Distribute L_axial across stator stack + airgap (x6 viz) + rotor stack.
-        STATOR_TOOTH_T = 0.50 * L_axial
-        STATOR_YOKE_T = 0.18 * L_axial
-        ROTOR_T = max(h_m, 0.20 * L_axial)
-        ROTOR_BACK_T = 0.18 * L_axial
-        AIRGAP_VIZ = max(0.005, airgap_real * 6.0)
-
-        P_POLES = 2 * p_pairs
-        tooth_fill = 0.55
-        magnet_fill = max(0.30, min(0.98, alpha_p))
-
-        # ----- stator teeth (Q wedges separated by visible slots) ---------------
-        z_tooth_lo = AIRGAP_VIZ / 2
-        z_tooth_hi = z_tooth_lo + STATOR_TOOTH_T
-        teeth = pv.MultiBlock()
-        dt = 2.0 * np.pi / Q
-        for k in range(Q):
-            tc = 2.0 * np.pi * k / Q
-            teeth.append(
-                _annular_sector(
-                    R_IN, R_OUT,
-                    tc - dt * tooth_fill / 2.0,
-                    tc + dt * tooth_fill / 2.0,
-                    z_tooth_lo, z_tooth_hi,
-                )
+        rotor_set = set(bundle.rotor_actor_names)
+        for name in bundle.meshes.keys():  # noqa: SIM118 (MultiBlock has no __contains__)
+            mesh = bundle.meshes[name]
+            if mesh is None or mesh.n_points == 0:
+                continue
+            color = COLORS.get(name, (0.6, 0.6, 0.6))
+            actor = self._plotter.add_mesh(
+                mesh,
+                color=color,
+                name=name,
+                smooth_shading=False,
             )
-        self._plotter.add_mesh(
-            teeth.combine(), color=(0.72, 0.74, 0.78),
-            name="stator_teeth", smooth_shading=False,
-        )
+            if name in rotor_set:
+                self._rotor_actors.append(actor)
 
-        # ----- stator yoke (full annulus behind the teeth) ----------------------
-        yoke = _annular_sector(
-            R_IN, R_OUT + 0.005,
-            0.0, 2.0 * np.pi,
-            z_tooth_hi, z_tooth_hi + STATOR_YOKE_T,
-            n_arc=96,
-        )
-        self._plotter.add_mesh(yoke, color=(0.55, 0.55, 0.58), name="stator_yoke")
-
-        # ----- rotor magnets (alternating N=red, S=blue) ------------------------
-        z_mag_hi = -AIRGAP_VIZ / 2
-        z_mag_lo = z_mag_hi - ROTOR_T
-        dp = 2.0 * np.pi / P_POLES
-        mag_n = pv.MultiBlock()
-        mag_s = pv.MultiBlock()
-        for k in range(P_POLES):
-            tc = 2.0 * np.pi * k / P_POLES
-            seg = _annular_sector(
-                R_IN, R_OUT,
-                tc - dp * magnet_fill / 2.0,
-                tc + dp * magnet_fill / 2.0,
-                z_mag_lo, z_mag_hi,
-            )
-            (mag_n if k % 2 == 0 else mag_s).append(seg)
-        a_mag_n = self._plotter.add_mesh(
-            mag_n.combine(), color=(0.85, 0.27, 0.22), name="magnets_N",
-        )
-        a_mag_s = self._plotter.add_mesh(
-            mag_s.combine(), color=(0.22, 0.40, 0.85), name="magnets_S",
-        )
-
-        # ----- rotor back iron --------------------------------------------------
-        back_iron = _annular_sector(
-            R_IN - 0.005, R_OUT + 0.005,
-            0.0, 2.0 * np.pi,
-            z_mag_lo - ROTOR_BACK_T, z_mag_lo,
-            n_arc=96,
-        )
-        a_back = self._plotter.add_mesh(
-            back_iron, color=(0.32, 0.28, 0.28), name="rotor_back",
-        )
-
-        # The shaft rotates with the rotor too.
-        self._rotor_actors = [a_mag_n, a_mag_s, a_back]
-
-        # ----- shaft ------------------------------------------------------------
-        shaft_h = (z_tooth_hi + STATOR_YOKE_T) - (z_mag_lo - ROTOR_BACK_T) + 0.04
-        shaft_z = ((z_tooth_hi + STATOR_YOKE_T) + (z_mag_lo - ROTOR_BACK_T)) / 2.0
-        shaft = pv.Cylinder(
-            center=(0.0, 0.0, shaft_z),
-            direction=(0.0, 0.0, 1.0),
-            radius=SHAFT_R,
-            height=shaft_h,
-            resolution=48,
-        )
-        a_shaft = self._plotter.add_mesh(shaft, color=(0.30, 0.30, 0.34), name="shaft")
-        self._rotor_actors.append(a_shaft)
-
-        # Restore prior rotation pose so editing a param mid-spin doesn't snap
-        # the rotor visually.
         if prev_angle:
             for actor in self._rotor_actors:
                 with contextlib.suppress(Exception):
@@ -296,43 +151,34 @@ class ViewportWidget(QWidget):
 
         self.reset_camera()
 
-    def set_mesh(self, name: str, mesh, **kwargs) -> None:
-        """Add or replace a named mesh actor. Stub used by later steps."""
-        if self._plotter is None:
-            return
-        self._plotter.add_mesh(mesh, name=name, **kwargs)
-        self._plotter.render()
+    def show_placeholder(self, params: dict | None = None) -> None:
+        """Backward-compatible shim.
 
-    def overlay_scalar(self, name: str, array_name: str, cmap: str = "viridis") -> None:
-        """Re-color an existing mesh actor by a scalar array. Stub."""
-        # Real implementation arrives with Step 4 (field viz).
-        if self._plotter is None:
-            return
-        try:
-            actor = self._plotter.renderer.actors.get(name)
-            if actor is None:
-                return
-            mapper = actor.GetMapper()
-            mapper.SelectColorArray(array_name)
-            mapper.SetScalarModeToUsePointFieldData()
-            self._plotter.render()
-        except Exception as exc:  # pragma: no cover
-            logger.debug("overlay_scalar failed: {}", exc)
-
-    def last_fps(self) -> float:
-        return self._fps_last
+        Maps the legacy SI ``params`` dict onto an :class:`AFPMConfig`
+        with topology = SSSR and forwards to :meth:`show_geometry`. The
+        modern path is to build :class:`GeometryBundle` upstream.
+        """
+        if params is None:
+            cfg = AFPMConfig(topology=Topology.SSSR)
+        else:
+            cfg = AFPMConfig(
+                topology=Topology.SSSR,
+                D_o=float(params.get("D_o", 0.240)),
+                D_i=float(params.get("D_i", 0.150)),
+                L_axial=float(params.get("L_axial", 0.060)),
+                g=float(params.get("g", 0.001)),
+                h_m=float(params.get("h_m", 0.006)),
+                alpha_p=float(params.get("alpha_p", 0.78)),
+                p_pairs=max(1, int(round(params.get("p_pairs", 8)))),
+                Q_s=max(3, int(round(params.get("Q", 24)))),
+            )
+        self.show_geometry(build_geometry(cfg))
 
     # ---------------------------------------------------------------------------
     # Rotor pose -- driven externally by the physics engine.
     # ---------------------------------------------------------------------------
     def set_rotor_angle(self, theta_deg: float) -> None:
-        """Set absolute mechanical-angle pose of the rotor actors.
-
-        Called by :class:`afpm_studio.ui.main_window.MainWindow` in
-        response to :sig:`PhysicsEngine.state_changed`. The angle is
-        applied as an absolute orientation (not an incremental rotation),
-        so jumps and parameter rebuilds stay deterministic.
-        """
+        """Set absolute mechanical-angle pose of the rotor actors."""
         if self._plotter is None or not self._rotor_actors:
             return
         wrapped = theta_deg % 360.0
@@ -345,6 +191,9 @@ class ViewportWidget(QWidget):
     @property
     def rotor_angle_deg(self) -> float:
         return self._rotor_angle_deg
+
+    def last_fps(self) -> float:
+        return self._fps_last
 
     # ---------------------------------------------------------------------------
     # Internal

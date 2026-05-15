@@ -1,21 +1,45 @@
 """Parametric AFPM geometry builders.
 
-Planned (Step 2):
+Public surface:
 
-* :class:`AFPMConfig` - frozen dataclass mirroring :mod:`afpm_studio.ui.parameter_tree`.
-* :func:`build_geometry(cfg)` - returns a :class:`pyvista.MultiBlock` containing
-  named meshes for stator, rotor, magnets, shaft, frame, end-turns.
-* Topology-specific builders: :func:`build_sssr`, :func:`build_torus_ns`,
-  :func:`build_torus_nn`, :func:`build_yasa`, :func:`build_coreless`.
+* :class:`AFPMConfig` -- frozen dataclass describing one machine.
+* :class:`Topology` -- enum of selectable topologies.
+* :class:`GeometryBundle` -- builder output (named meshes + rotor list).
+* :func:`build_geometry` -- dispatches on :attr:`AFPMConfig.topology` to
+  the correct topology builder.
+* :data:`COLORS` -- per-mesh-name RGB table used by the viewport.
+* :mod:`afpm_studio.geometry.primitives` -- low-level mesh helpers
+  (annular_sector, disc_annulus, axial_cylinder).
 
-Planned (Step 3):
-
-* :class:`BezierSlotProfile` - editable Bezier slot cross-section with
-  control-point manipulation and constraint validation.
-* :func:`stitch_slot_into_disc` - replaces the slotted annulus of a single
-  stator without rebuilding the whole disc (incremental remesh).
+Step 3 will add Bezier slot profiles + incremental remesh; Step 4 will
+add the FEM-grade mesh needed by the magnetostatic solver. Those
+additions are designed to plug into the same :class:`GeometryBundle`
+interface so the viewport and engine consumers stay unchanged.
 """
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from .builders import (
+    COLORS,
+    GeometryBundle,
+    build_coreless,
+    build_geometry,
+    build_sssr,
+    build_torus_nn,
+    build_torus_ns,
+    build_yasa,
+)
+from .config import AFPMConfig, Topology
+
+__all__ = [
+    "AFPMConfig",
+    "COLORS",
+    "GeometryBundle",
+    "Topology",
+    "build_coreless",
+    "build_geometry",
+    "build_sssr",
+    "build_torus_nn",
+    "build_torus_ns",
+    "build_yasa",
+]

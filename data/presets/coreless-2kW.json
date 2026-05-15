@@ -1,0 +1,17 @@
+{
+  "topology": "coreless",
+  "D_o": 0.180,
+  "D_i": 0.090,
+  "L_axial": 0.040,
+  "g": 0.0015,
+  "h_m": 0.008,
+  "p_pairs": 5,
+  "Q_s": 15,
+  "alpha_p": 0.85,
+  "Br": 1.32,
+  "lambda_PM": 0.035,
+  "h_yoke": 0.000,
+  "h_rotor_back": 0.005,
+  "D_shaft": 0.020,
+  "tooth_fill": 0.55
+}

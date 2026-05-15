@@ -1,0 +1,17 @@
+{
+  "topology": "yasa",
+  "D_o": 0.240,
+  "D_i": 0.150,
+  "L_axial": 0.060,
+  "g": 0.001,
+  "h_m": 0.006,
+  "p_pairs": 8,
+  "Q_s": 24,
+  "alpha_p": 0.78,
+  "Br": 1.32,
+  "lambda_PM": 0.08,
+  "h_yoke": 0.000,
+  "h_rotor_back": 0.006,
+  "D_shaft": 0.030,
+  "tooth_fill": 0.55
+}

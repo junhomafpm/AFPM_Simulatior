@@ -23,14 +23,19 @@ from dataclasses import dataclass, field
 from loguru import logger
 from PySide6.QtCore import QModelIndex, Qt, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QDockWidget,
+    QHBoxLayout,
     QHeaderView,
+    QLabel,
     QStyledItemDelegate,
     QTreeWidget,
     QTreeWidgetItem,
+    QVBoxLayout,
     QWidget,
 )
 
+from ..geometry import AFPMConfig, Topology
 from ..units import Quantity
 
 
@@ -53,7 +58,6 @@ class ParamDef:
 # ---------------------------------------------------------------------------
 def _schema() -> list[ParamDef]:
     return [
-        ParamDef("Topology", 0, "-", "Topology selector handled by combo (Step 2)."),
         ParamDef(
             "Geometry",
             0,
@@ -62,13 +66,17 @@ def _schema() -> list[ParamDef]:
             children=[
                 ParamDef("Outer diameter D_o", 240.0, "mm", "Active outer diameter."),
                 ParamDef("Inner diameter D_i", 150.0, "mm", "Active inner diameter."),
-                ParamDef("Axial length L_axial", 40.0, "mm", "Active stack length."),
+                ParamDef("Axial length L_axial", 60.0, "mm", "Active stack length."),
                 ParamDef("Airgap g", 1.0, "mm", "Per-side mechanical airgap."),
                 ParamDef("Magnet thickness h_m", 6.0, "mm", "PM axial thickness."),
                 ParamDef("Pole-arc ratio alpha_p", 0.78, "-", "Magnet pole arc / pole pitch."),
                 ParamDef("Pole pairs p", 8, "-", "Number of pole pairs."),
                 ParamDef("Slot count Q_s", 24, "-", "Total stator slot count."),
                 ParamDef("Slots/pole/phase q", 0.5, "-", "Distribution factor."),
+                ParamDef("Stator yoke h_yoke", 8.0, "mm", "Stator yoke (back-iron) thickness, per stator."),
+                ParamDef("Rotor back h_rotor_back", 6.0, "mm", "Rotor back-iron thickness."),
+                ParamDef("Shaft diameter D_shaft", 30.0, "mm", "Shaft outer diameter."),
+                ParamDef("Tooth fill ratio", 0.55, "-", "Fraction of pole pitch occupied by stator tooth (Step 3: Bezier)."),
             ],
         ),
         ParamDef(
@@ -170,6 +178,10 @@ GEOM_KEY_MAP: dict[str, str] = {
     "Pole-arc ratio alpha_p": "alpha_p",
     "Pole pairs p": "p_pairs",
     "Slot count Q_s": "Q",
+    "Stator yoke h_yoke": "h_yoke",
+    "Rotor back h_rotor_back": "h_rotor_back",
+    "Shaft diameter D_shaft": "D_shaft",
+    "Tooth fill ratio": "tooth_fill",
 }
 
 
@@ -185,20 +197,51 @@ class _ValueColumnDelegate(QStyledItemDelegate):
 class ParameterTreeDock(QDockWidget):
     """Hierarchical parameter editor (left dock).
 
+    Layout: a topology selector :class:`QComboBox` sits above the
+    hierarchical :class:`QTreeWidget`.
+
     Signals
     -------
     parameter_changed : (path: str, si_value: float)
         Emitted whenever the user successfully edits a leaf value.
+    topology_changed : (topology: Topology)
+        Emitted when the user picks a new entry from the topology combo.
     """
 
     parameter_changed = Signal(str, float)
+    topology_changed = Signal(object)  # carries Topology enum
+
+    # User-facing labels for the topology combo. Order = combo display order.
+    _TOPOLOGY_LABELS: dict[Topology, str] = {
+        Topology.YASA:     "YASA (yokeless, 2 stators + 1 rotor)",
+        Topology.SSSR:     "SSSR (single-stator single-rotor)",
+        Topology.TORUS_NS: "TORUS-NS (NS magnet alignment)",
+        Topology.TORUS_NN: "TORUS-NN (NN magnet alignment)",
+        Topology.CORELESS: "Coreless (zero-cogging)",
+    }
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__("Parameters", parent)
         self.setObjectName("ParameterTreeDock")
         self.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
 
-        self._tree = QTreeWidget(self)
+        host = QWidget(self)
+        outer = QVBoxLayout(host)
+        outer.setContentsMargins(4, 4, 4, 4)
+        outer.setSpacing(4)
+
+        # ----- topology selector -------------------------------------------
+        topo_row = QHBoxLayout()
+        topo_row.addWidget(QLabel("Topology:"))
+        self._topo_combo = QComboBox()
+        for topo, label in self._TOPOLOGY_LABELS.items():
+            self._topo_combo.addItem(label, userData=topo)
+        self._topo_combo.currentIndexChanged.connect(self._on_topology_index_changed)
+        topo_row.addWidget(self._topo_combo, 1)
+        outer.addLayout(topo_row)
+
+        # ----- parameter tree ----------------------------------------------
+        self._tree = QTreeWidget()
         self._tree.setColumnCount(3)
         self._tree.setHeaderLabels(["Parameter", "Value", "Unit"])
         self._tree.setAlternatingRowColors(True)
@@ -216,7 +259,9 @@ class ParameterTreeDock(QDockWidget):
         self._tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self._tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self._tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.setWidget(self._tree)
+        outer.addWidget(self._tree, 1)
+
+        self.setWidget(host)
 
         self._suspend_signals = False
         self._tree.itemChanged.connect(self._on_item_changed)
@@ -355,3 +400,97 @@ class ParameterTreeDock(QDockWidget):
         """Convenience: current pole-pair count as an int (default 8)."""
         params = self.current_geom_params()
         return max(1, int(round(params.get("p_pairs", 8))))
+
+    # ---------------------------------------------------------------------------
+    # Topology selector
+    # ---------------------------------------------------------------------------
+    def current_topology(self) -> Topology:
+        return self._topo_combo.currentData()
+
+    def _on_topology_index_changed(self, idx: int) -> None:
+        topo = self._topo_combo.itemData(idx)
+        if topo is not None:
+            logger.info("Topology -> {}", topo.value)
+            self.topology_changed.emit(topo)
+
+    def _set_topology_silently(self, topo: Topology) -> None:
+        """Pick *topo* without firing :sig:`topology_changed`."""
+        idx = self._topo_combo.findData(topo)
+        if idx < 0:
+            return
+        self._topo_combo.blockSignals(True)
+        try:
+            self._topo_combo.setCurrentIndex(idx)
+        finally:
+            self._topo_combo.blockSignals(False)
+
+    # ---------------------------------------------------------------------------
+    # AFPMConfig <-> tree bridge
+    # ---------------------------------------------------------------------------
+    def current_afpm_config(self) -> AFPMConfig:
+        """Build an :class:`AFPMConfig` from the current tree + combo state."""
+        params = self.current_engine_params()
+        geom = self.current_geom_params()
+        return AFPMConfig(
+            topology=self.current_topology(),
+            D_o=geom.get("D_o", 0.240),
+            D_i=geom.get("D_i", 0.150),
+            L_axial=geom.get("L_axial", 0.060),
+            g=geom.get("g", 0.001),
+            h_m=geom.get("h_m", 0.006),
+            alpha_p=geom.get("alpha_p", 0.78),
+            p_pairs=int(round(geom.get("p_pairs", 8))),
+            Q_s=int(round(geom.get("Q", 24))),
+            h_yoke=geom.get("h_yoke", 0.008),
+            h_rotor_back=geom.get("h_rotor_back", 0.006),
+            D_shaft=geom.get("D_shaft", 0.030),
+            tooth_fill=geom.get("tooth_fill", 0.55),
+            Br=params.get("Magnet/Br at 20 degC", 1.32),
+            lambda_PM=params.get("Magnet/lambda_PM", 0.08),
+        )
+
+    def load_config(self, cfg: AFPMConfig) -> None:
+        """Populate the tree (and topology combo) from *cfg*.
+
+        Suspends :sig:`parameter_changed` for the bulk update so callers
+        can decide when to trigger a rebuild (typically once at the end).
+        """
+        # Topology first; signal is suppressed so MainWindow can drive
+        # the rebuild manually after the values land.
+        self._set_topology_silently(cfg.topology)
+
+        # Map AFPMConfig field -> parameter-tree leaf display name (in user units).
+        # We invert GEOM_KEY_MAP and provide per-field unit conversion.
+        cfg_to_leaf: dict[str, tuple[str, float]] = {
+            "D_o":          ("Outer diameter D_o",       cfg.D_o * 1e3),
+            "D_i":          ("Inner diameter D_i",       cfg.D_i * 1e3),
+            "L_axial":      ("Axial length L_axial",     cfg.L_axial * 1e3),
+            "g":            ("Airgap g",                 cfg.g * 1e3),
+            "h_m":          ("Magnet thickness h_m",     cfg.h_m * 1e3),
+            "alpha_p":      ("Pole-arc ratio alpha_p",   cfg.alpha_p),
+            "p_pairs":      ("Pole pairs p",             float(cfg.p_pairs)),
+            "Q":            ("Slot count Q_s",           float(cfg.Q_s)),
+            "h_yoke":       ("Stator yoke h_yoke",       cfg.h_yoke * 1e3),
+            "h_rotor_back": ("Rotor back h_rotor_back",  cfg.h_rotor_back * 1e3),
+            "D_shaft":      ("Shaft diameter D_shaft",   cfg.D_shaft * 1e3),
+            "tooth_fill":   ("Tooth fill ratio",         cfg.tooth_fill),
+            "Br":           ("Br at 20 degC",            cfg.Br),
+            "lambda_PM":    ("lambda_PM",                cfg.lambda_PM),
+        }
+
+        self._suspend_signals = True
+        try:
+            def walk(item: QTreeWidgetItem) -> None:
+                for i in range(item.childCount()):
+                    ch = item.child(i)
+                    entry: ParamDef | None = ch.data(1, Qt.ItemDataRole.UserRole)
+                    if entry is not None:
+                        for _, (leaf_name, value) in cfg_to_leaf.items():
+                            if ch.text(0) == leaf_name:
+                                ch.setText(1, f"{value:g}")
+                                entry.default_user = value
+                                break
+                    walk(ch)
+            walk(self._tree.invisibleRootItem())
+        finally:
+            self._suspend_signals = False

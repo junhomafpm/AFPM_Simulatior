@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from .. import __version__
+from ..geometry import Topology, build_geometry
+from ..io import load_preset, save_preset
 from ..logging_config import attach_qt_sink
 from ..sim import PhysicsEngine
 from .parameter_tree import ParameterTreeDock
@@ -64,10 +66,11 @@ class MainWindow(QMainWindow):
         self._scope_dock = ScopePanelDock(self)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self._scope_dock)
 
-        # Push initial geometry params from the tree into the viewport, then
-        # rebuild whenever a geometry parameter changes.
-        self._viewport.show_placeholder(self._param_dock.current_geom_params())
+        # Push initial geometry from the tree into the viewport, then
+        # rebuild whenever a Geometry param or the topology changes.
+        self._rebuild_geometry()
         self._param_dock.parameter_changed.connect(self._on_param_changed)
+        self._param_dock.topology_changed.connect(self._on_topology_changed)
 
         # ----- physics engine -------------------------------------------------------
         self._engine = PhysicsEngine(self)
@@ -220,22 +223,35 @@ class MainWindow(QMainWindow):
         self._engine.stop()
         self._scope_dock.clear_all()
         self._param_dock.load_defaults()
-        self._viewport.show_placeholder(self._param_dock.current_geom_params())
+        self._rebuild_geometry()
         self._push_initial_params_to_engine()
 
     def _on_open(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Open preset", "", "AFPM preset (*.json);;All files (*.*)"
+            self,
+            "Open preset",
+            "data/presets",
+            "AFPM preset (*.json);;All files (*.*)",
         )
         if path:
             self._load_preset(Path(path))
 
     def _on_save(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save preset", "", "AFPM preset (*.json)"
+            self,
+            "Save preset",
+            "data/presets",
+            "AFPM preset (*.json)",
         )
-        if path:
-            logger.warning("Preset save not yet implemented (Step 2): {}", path)
+        if not path:
+            return
+        try:
+            cfg = self._param_dock.current_afpm_config()
+            save_preset(cfg, path)
+            logger.success("Preset saved: {}", path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Save failed", str(exc))
+            logger.error("Preset save failed: {}", exc)
 
     def _on_export(self) -> None:
         logger.warning("Export not yet implemented (planned: Step 10).")
@@ -279,13 +295,33 @@ class MainWindow(QMainWindow):
         )
 
     def _load_preset(self, path: Path) -> None:
-        logger.warning("Preset loading not yet implemented (Step 2): {}", path)
+        try:
+            cfg = load_preset(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Load failed", str(exc))
+            logger.error("Preset load failed: {}", exc)
+            return
+        self._engine.stop()
+        self._scope_dock.clear_all()
+        self._param_dock.load_config(cfg)
+        self._rebuild_geometry()
+        self._push_initial_params_to_engine()
+        logger.success("Preset loaded: {} ({})", path, cfg.topology.value)
+
+    def _rebuild_geometry(self) -> None:
+        """Re-run the topology builder and push the bundle to the viewport."""
+        cfg = self._param_dock.current_afpm_config()
+        bundle = build_geometry(cfg)
+        self._viewport.show_geometry(bundle)
+
+    def _on_topology_changed(self, topology: Topology) -> None:
+        self._rebuild_geometry()
 
     def _on_param_changed(self, path: str, si_value: float) -> None:
         """React to parameter-tree edits."""
-        # Geometry edits rebuild the placeholder mesh.
+        # Geometry edits rebuild the topology mesh.
         if path.startswith("Geometry/"):
-            self._viewport.show_placeholder(self._param_dock.current_geom_params())
+            self._rebuild_geometry()
         # Any path mapped in _ENGINE_SETTERS retunes the live sim.
         setter_name = _ENGINE_SETTERS.get(path)
         if setter_name is not None:
