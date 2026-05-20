@@ -20,4 +20,26 @@ Planned modules:
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from .airgap_solver import (
+    AirgapFieldResult,
+    RZFluxGrid,
+    ThetaZFluxGrid,
+    airgap_field_profile,
+    coil_current_sources,
+    compute_rz_flux_grid,
+    compute_thetaz_flux_grid,
+    lambda_pm_from_fem,
+    peak_airgap_Bz,
+)
+
+__all__ = [
+    "AirgapFieldResult",
+    "RZFluxGrid",
+    "ThetaZFluxGrid",
+    "airgap_field_profile",
+    "coil_current_sources",
+    "compute_rz_flux_grid",
+    "compute_thetaz_flux_grid",
+    "lambda_pm_from_fem",
+    "peak_airgap_Bz",
+]

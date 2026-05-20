@@ -29,13 +29,15 @@ from .builders import (
     build_torus_ns,
     build_yasa,
 )
-from .config import AFPMConfig, Topology
+from .config import AFPMConfig, Topology, WindingPattern, WireType
 
 __all__ = [
     "AFPMConfig",
     "COLORS",
     "GeometryBundle",
     "Topology",
+    "WindingPattern",
+    "WireType",
     "build_coreless",
     "build_geometry",
     "build_sssr",

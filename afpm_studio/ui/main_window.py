@@ -23,6 +23,7 @@ from ..geometry import Topology, build_geometry
 from ..io import load_preset, save_preset
 from ..logging_config import attach_qt_sink
 from ..sim import PhysicsEngine
+from ..sim.flux_linkage import estimate_lambda_pm
 from .parameter_tree import ParameterTreeDock
 from .scope_panel import ScopePanelDock
 from .viewport import ViewportWidget
@@ -37,7 +38,7 @@ _ENGINE_SETTERS: dict[str, str] = {
     "Geometry/Pole pairs p":           "set_pole_pairs",
     "Geometry/Slot count Q_s":         "set_slot_count",
     "Magnet/lambda_PM":                "set_lambda_pm",
-    "Magnet/T_cog amplitude":          "set_cogging_amp",
+    "Magnet/Cogging scale K_cog":      "set_cogging_scale",
     "Magnet/h6 ratio":                 "set_h6_ratio",
     "Magnet/h12 ratio":                "set_h12_ratio",
     "Drive/T_ref":                     "set_torque_ref",
@@ -45,6 +46,19 @@ _ENGINE_SETTERS: dict[str, str] = {
     "Drive/J inertia":                 "set_inertia",
     "Drive/B_visc":                    "set_viscous",
 }
+
+# Special-case the auto-derive toggle: not a scalar setter, but a bool.
+_AUTO_LAMBDA_PATH = "Magnet/Auto-derive λ_PM"
+
+# Tree paths whose edits should re-derive cogging from the full
+# geometry (alpha_p / airgap / magnet thickness / Br / D_o / D_i are
+# all factors in cogging_amplitudes()). Slot/pole count are covered by
+# the engine's own setters (which re-apply via the cached cfg).
+_GEOM_TRIGGERS_APPLY_GEOMETRY = (
+    "Geometry/",
+    "Magnet/Br at 20 degC",
+    "Magnet/Cogging scale K_cog",
+)
 
 
 class MainWindow(QMainWindow):
@@ -71,12 +85,17 @@ class MainWindow(QMainWindow):
         self._rebuild_geometry()
         self._param_dock.parameter_changed.connect(self._on_param_changed)
         self._param_dock.topology_changed.connect(self._on_topology_changed)
+        self._param_dock.winding_changed.connect(self._on_winding_changed)
+        self._param_dock.winding_applied.connect(self._on_winding_applied)
 
         # ----- physics engine -------------------------------------------------------
-        self._engine = PhysicsEngine(self)
+        # No QObject parent: moveToThread() requires a parentless QObject.
+        # MainWindow keeps a Python ref + calls shutdown() in closeEvent.
+        self._engine = PhysicsEngine()
         # Seed engine with current tree values so the live state matches the UI.
         self._push_initial_params_to_engine()
         self._engine.state_changed.connect(self._on_engine_state)
+        self._engine.diagnostics_changed.connect(self._on_engine_diagnostics)
 
         # ----- menus / toolbars / statusbar -----------------------------------------
         self._build_menus()
@@ -120,6 +139,8 @@ class MainWindow(QMainWindow):
         sim_menu.addAction(self._mk_action(
             "Toggle Ripple Compensator", self._on_toggle_ripple, "Ctrl+R"))
         sim_menu.addSeparator()
+        sim_menu.addAction(self._mk_action(
+            "FEM &Cross-check (λ_PM)…", self._on_run_fem_crosscheck))
         sim_menu.addAction(self._mk_action("Run &Validation Suite", self._on_validate))
 
         view_menu = mb.addMenu("&View")
@@ -145,6 +166,8 @@ class MainWindow(QMainWindow):
         tb.addAction(self._mk_action("Run", self._on_run))
         tb.addAction(self._mk_action("Pause", self._on_pause))
         tb.addAction(self._mk_action("Stop", self._on_stop))
+        tb.addSeparator()
+        tb.addAction(self._mk_action("FEM Check", self._on_run_fem_crosscheck))
         tb.addSeparator()
         tb.addAction(self._mk_action("Export", self._on_export))
 
@@ -181,9 +204,52 @@ class MainWindow(QMainWindow):
     def _push_initial_params_to_engine(self) -> None:
         """Seed the engine from the parameter tree's current state."""
         snapshot = self._param_dock.current_engine_params()
+        # Seed K_cog + auto-lambda toggle BEFORE geometry so the very
+        # first apply_geometry() picks up the user-chosen modes.
+        if "Magnet/Cogging scale K_cog" in snapshot:
+            self._engine.set_cogging_scale(snapshot["Magnet/Cogging scale K_cog"])
+        if _AUTO_LAMBDA_PATH in snapshot:
+            self._engine.set_auto_lambda_pm(bool(snapshot[_AUTO_LAMBDA_PATH] >= 0.5))
+        # Seed full geometry so cogging amplitudes + lambda_pm are populated.
+        cfg = self._param_dock.current_afpm_config()
+        self._engine.apply_geometry(cfg)
+        # Reflect the derived lambda_pm back into the tree so the user
+        # sees the live value.
+        self._sync_derived_lambda_pm_to_tree(cfg)
         for path, setter_name in _ENGINE_SETTERS.items():
             if path in snapshot:
                 getattr(self._engine, setter_name)(snapshot[path])
+
+    def _sync_derived_lambda_pm_to_tree(self, cfg) -> None:
+        """If auto-derive is ON, push the engine's effective λ_PM back
+        into the parameter tree so the read-out matches the plant.
+        No-op when the user picked manual mode."""
+        if not self._engine._auto_lambda_pm:  # noqa: SLF001 -- intentional
+            return
+        self._param_dock.set_lambda_pm_display(estimate_lambda_pm(cfg))
+
+    def _on_engine_diagnostics(
+        self,
+        P_cu: float, P_fe: float, P_mag: float, eta: float,
+        T_w: float, T_i: float, T_m: float,
+        L_d: float, L_q: float,
+    ) -> None:
+        """Push the engine's loss / thermal / dq diagnostics into the scope."""
+        # Use the latest timestamp emitted by state_changed; scope keys
+        # without a 't' fall back to its own accumulator if needed.
+        sample = {
+            "t": self._engine.state()[0],
+            "P_copper":   P_cu,
+            "P_iron":     P_fe,
+            "P_magnet":   P_mag,
+            "eta_percent": eta * 100.0,
+            "T_winding":  T_w,
+            "T_iron":     T_i,
+            "T_magnet":   T_m,
+            "L_d_mH":     L_d * 1e3,
+            "L_q_mH":     L_q * 1e3,
+        }
+        self._scope_dock.push_sample(sample)
 
     def _on_engine_state(
         self,
@@ -284,6 +350,54 @@ class MainWindow(QMainWindow):
     def _on_validate(self) -> None:
         logger.warning("Validation suite not yet implemented (planned: Step 10).")
 
+    def _on_run_fem_crosscheck(self) -> None:
+        """Run the FEM cross-check on a background thread so the UI
+        stays responsive. A QProgressDialog tracks stage progress;
+        when finished, the graphical results dialog pops up."""
+        from .fem_result_dialog import FEMResultDialog
+        from .fem_worker import run_fem_in_background
+
+        cfg = self._param_dock.current_afpm_config()
+        # Capture the *live* plant iq so the θ-z section reflects the
+        # current armature reaction. When idle (engine never run) iq=0
+        # and the developed-view collapses to the open-circuit PM field.
+        iq_snapshot = self._engine.state()[4]
+        self._lbl_status.setText("Running FEM cross-check…")
+        logger.info(
+            "FEM cross-check started for topology={}, iq={:.3f} A.",
+            cfg.topology.value, iq_snapshot,
+        )
+
+        def _on_done(result, rz, thetaz, lam_fem, lam_an, B_an, elapsed):
+            logger.success("FEM cross-check done in {:.1f} s.", elapsed)
+            dlg = FEMResultDialog(
+                cfg=cfg, result=result, rz=rz, thetaz=thetaz,
+                lam_fem=lam_fem, lam_an=lam_an, B_an=B_an,
+                elapsed_s=elapsed, parent=self,
+            )
+            adopt = dlg.exec() == dlg.DialogCode.Accepted
+            if adopt:
+                self._engine.set_auto_lambda_pm(False)
+                self._engine.set_lambda_pm(lam_fem)
+                self._param_dock.set_lambda_pm_display(lam_fem)
+                logger.success("Adopted FEM λ_PM = {:.4g} Wb.", lam_fem)
+            self._lbl_status.setText("Idle")
+            self._fem_thread = self._fem_worker = self._fem_orch = None
+
+        def _on_fail(msg):
+            from PySide6.QtWidgets import QMessageBox
+            logger.error("FEM cross-check failed: {}", msg)
+            QMessageBox.critical(self, "FEM Cross-check failed", msg)
+            self._lbl_status.setText("Idle")
+            self._fem_thread = self._fem_worker = self._fem_orch = None
+
+        # Hold thread + worker + orchestrator refs until callbacks fire.
+        self._fem_thread, self._fem_worker, self._fem_orch = \
+            run_fem_in_background(
+                cfg, self, _on_done, _on_fail,
+                iq_snapshot=iq_snapshot,
+            )
+
     def _on_about(self) -> None:
         QMessageBox.about(
             self,
@@ -317,8 +431,38 @@ class MainWindow(QMainWindow):
     def _on_topology_changed(self, topology: Topology) -> None:
         self._rebuild_geometry()
 
+    def _on_winding_changed(self, cfg) -> None:
+        """Winding tab edit (preview-only) -- refresh engine's cached cfg.
+
+        The conductor topology / turn count don't influence the analytical
+        torque plant (those couplings land in Steps 6 & 7), but keeping
+        the engine's cached cfg synchronised means later geometry edits
+        (alpha_p / Q_s) recompute cogging against the *current* winding
+        snapshot. The 3D viewport is **not** rebuilt here -- that only
+        happens when the user explicitly clicks Apply.
+        """
+        self._engine.apply_geometry(self._param_dock.current_afpm_config())
+
+    def _on_winding_applied(self, cfg) -> None:
+        """Explicit Apply: rebuild the 3D viewport and re-seed the engine."""
+        self._rebuild_geometry()
+        self._engine.apply_geometry(self._param_dock.current_afpm_config())
+        # SUCCESS level so the status bar shows it (INFO is silenced there
+        # for verbosity reasons during physics ticks).
+        logger.success(
+            "Winding applied to 3D model "
+            "(splits={}, wire={}, N_c={}).",
+            cfg.n_coil_splits, cfg.wire_type.value, cfg.turns_per_coil,
+        )
+
     def _on_param_changed(self, path: str, si_value: float) -> None:
         """React to parameter-tree edits."""
+        # Auto-lambda toggle takes priority -- update the engine mode
+        # first so the subsequent apply_geometry picks up the new mode.
+        if path == _AUTO_LAMBDA_PATH:
+            self._engine.set_auto_lambda_pm(si_value >= 0.5)
+            self._sync_derived_lambda_pm_to_tree(self._param_dock.current_afpm_config())
+            return
         # Geometry edits rebuild the topology mesh.
         if path.startswith("Geometry/"):
             self._rebuild_geometry()
@@ -327,6 +471,14 @@ class MainWindow(QMainWindow):
         if setter_name is not None:
             getattr(self._engine, setter_name)(si_value)
             logger.debug("Engine.{}({:g})", setter_name, si_value)
+        # Re-derive cogging + lambda_pm + k_w from the full geometry
+        # when any field that feeds them is edited. (Pole/slot count
+        # are handled inside the engine's own setters.)
+        if path.startswith(_GEOM_TRIGGERS_APPLY_GEOMETRY) \
+                and path not in ("Geometry/Pole pairs p", "Geometry/Slot count Q_s"):
+            cfg = self._param_dock.current_afpm_config()
+            self._engine.apply_geometry(cfg)
+            self._sync_derived_lambda_pm_to_tree(cfg)
 
     # ---------------------------------------------------------------------------
     # Status helpers

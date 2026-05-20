@@ -33,13 +33,23 @@ except Exception:  # pragma: no cover
 # :class:`afpm_studio.sim.PhysicsEngine.state_changed` arguments where
 # applicable; others are derived (e.g. rpm from omega_m).
 SIGNAL_CHANNELS: dict[str, str] = {
-    "omega_m [rad/s]": "omega",
-    "speed [rpm]":     "rpm",
-    "theta_m [deg]":   "theta_m_deg",
-    "theta_e [deg]":   "theta_e_deg",
-    "T_em [Nm]":       "T_em",
-    "T_ref [Nm]":      "T_ref",
-    "i_q [A]":         "iq",
+    "omega_m [rad/s]":     "omega",
+    "speed [rpm]":         "rpm",
+    "theta_m [deg]":       "theta_m_deg",
+    "theta_e [deg]":       "theta_e_deg",
+    "T_em [Nm]":           "T_em",
+    "T_ref [Nm]":          "T_ref",
+    "i_q [A]":             "iq",
+    # --- diagnostics (loss + thermal + dq) ---
+    "P_copper [W]":        "P_copper",
+    "P_iron [W]":          "P_iron",
+    "P_magnet [W]":        "P_magnet",
+    "Efficiency [%]":      "eta_percent",
+    "T_winding [°C]":      "T_winding",
+    "T_iron [°C]":         "T_iron",
+    "T_magnet [°C]":       "T_magnet",
+    "L_d [mH]":            "L_d_mH",
+    "L_q [mH]":            "L_q_mH",
 }
 
 _BUFFER_LEN = 4096

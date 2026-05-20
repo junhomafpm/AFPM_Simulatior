@@ -39,11 +39,14 @@ def test_constants_load() -> None:
 
 
 def test_parameter_schema_has_full_geometry_keys() -> None:
+    """Tree exposes design groups; Winding moved to its own tab/widget."""
     from afpm_studio.ui.parameter_tree import _schema
 
     names = {p.name for p in _schema()}
-    for required in ("Geometry", "Slot", "Winding", "Magnet", "Electrical", "Thermal"):
+    for required in ("Geometry", "Slot", "Magnet", "Electrical", "Thermal"):
         assert required in names, f"missing top-level group {required!r}"
+    # Winding now lives in WindingDesignerWidget, not the tree.
+    assert "Winding" not in names
 
 
 @pytest.mark.gui

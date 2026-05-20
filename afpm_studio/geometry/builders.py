@@ -45,6 +45,20 @@ COLORS: dict[str, tuple[float, float, float]] = {
     "rotor_back_top":    (0.32, 0.28, 0.28),
     "rotor_back_bot":    (0.32, 0.28, 0.28),
     "windings":          (0.85, 0.55, 0.25),
+    "windings_top":      (0.85, 0.55, 0.25),
+    "windings_bot":      (0.85, 0.55, 0.25),
+    # Per-phase coil colours (60-degree phase belt). A-B-C palette is
+    # picked for high contrast against the silver tooth iron and the
+    # red/blue magnets.
+    "windings_A":        (0.95, 0.55, 0.20),  # phase A -- copper / orange
+    "windings_B":        (0.35, 0.85, 0.45),  # phase B -- green
+    "windings_C":        (0.35, 0.55, 0.95),  # phase C -- blue
+    "windings_top_A":    (0.95, 0.55, 0.20),
+    "windings_top_B":    (0.35, 0.85, 0.45),
+    "windings_top_C":    (0.35, 0.55, 0.95),
+    "windings_bot_A":    (0.95, 0.55, 0.20),
+    "windings_bot_B":    (0.35, 0.85, 0.45),
+    "windings_bot_C":    (0.35, 0.55, 0.95),
     "shaft":             (0.30, 0.30, 0.34),
 }
 
@@ -85,22 +99,85 @@ def _stator_teeth(cfg: AFPMConfig, z_lo: float, z_hi: float) -> pv.PolyData:
     return blocks.combine()
 
 
-def _winding_bundles(cfg: AFPMConfig, z_lo: float, z_hi: float) -> pv.PolyData:
-    """Coreless stator stand-in: Q_s rectangular copper bundles."""
-    R_out = cfg.D_o / 2.0 - 0.003
-    R_in = cfg.D_i / 2.0 + 0.003
+def _slot_to_phase(k: int, Q_s: int, p_pairs: int) -> int:
+    """Return 0/1/2 for the A/B/C phase that slot *k* belongs to.
+
+    Uses the standard 60° phase-belt rule [Pyr14]_: walk the electrical
+    angle from slot 0 in 60° belts and read off A+, C-, B+, A-, C+, B-.
+    The +/- distinction collapses into the same phase identity here
+    (only the colour matters; current direction is tracked separately
+    by the dq model that lands in Step 6).
+    """
+    theta_e_deg = (k * 360.0 * p_pairs / Q_s) % 360.0
+    belt = int(theta_e_deg / 60.0) % 6
+    # belt -> phase identity (0=A, 1=B, 2=C):
+    return (0, 2, 1, 0, 2, 1)[belt]
+
+
+def _coil_windings_by_phase(
+    cfg: AFPMConfig,
+    z_lo: float,
+    z_hi: float,
+    *,
+    in_slots: bool,
+) -> dict[int, pv.PolyData]:
+    """Per-phase annular-sector coil meshes.
+
+    Returns ``{0: A_mesh, 1: B_mesh, 2: C_mesh}``. Each slot's
+    ``cfg.n_coil_splits + 1`` stacked sub-coils land in whichever phase
+    bin :func:`_slot_to_phase` assigns to that slot. Rendering each phase
+    in its own colour lets the user see the dq phase-belt structure --
+    in particular how an alpha_p / Q_s edit redistributes coils between
+    phases (which is the whole reason "winding changes flip polarity").
+
+    For slotted topologies the coil mesh extends 2 mm past the tooth on
+    each side (a visual end-turn overhang); see [Pyr14]_ sec. 2.5 for
+    why the real end-turn length is much larger.
+
+    Parameters
+    ----------
+    in_slots : bool
+        ``True`` for slotted topologies (SSSR / YASA / TORUS); coils sit
+        in inter-tooth gaps. ``False`` for coreless; coils evenly
+        distributed with a small inter-coil gap.
+    """
+    R_out = cfg.D_o / 2.0
+    R_in = cfg.D_i / 2.0
     dt = _TWO_PI / cfg.Q_s
-    fill = 0.60
-    blocks = pv.MultiBlock()
+
+    if in_slots:
+        angular = dt * (1.0 - cfg.tooth_fill * 0.7)
+        center_offset = 0.5
+        end_turn = 0.002
+        z_lo -= end_turn
+        z_hi += end_turn
+    else:
+        angular = dt * 0.85
+        center_offset = 0.5
+
+    n_sub = max(1, int(cfg.n_coil_splits) + 1)
+    radial_gap = 0.0005 if n_sub > 1 else 0.0
+    radial_total = (R_out - R_in) - (n_sub - 1) * radial_gap
+    if radial_total <= 0.0:
+        radial_total = R_out - R_in
+        radial_gap = 0.0
+    sub_w = radial_total / n_sub
+
+    blocks: dict[int, pv.MultiBlock] = {0: pv.MultiBlock(),
+                                        1: pv.MultiBlock(),
+                                        2: pv.MultiBlock()}
     for k in range(cfg.Q_s):
-        tc = _TWO_PI * k / cfg.Q_s
-        blocks.append(annular_sector(
-            R_in, R_out,
-            tc - dt * fill / 2.0,
-            tc + dt * fill / 2.0,
-            z_lo, z_hi,
-        ))
-    return blocks.combine()
+        phase = _slot_to_phase(k, cfg.Q_s, cfg.p_pairs)
+        tc = _TWO_PI * (k + center_offset) / cfg.Q_s
+        th_lo = tc - 0.5 * angular
+        th_hi = tc + 0.5 * angular
+        for s in range(n_sub):
+            R_sub_out = R_out - s * (sub_w + radial_gap)
+            R_sub_in = R_sub_out - sub_w
+            blocks[phase].append(annular_sector(
+                R_sub_in, R_sub_out, th_lo, th_hi, z_lo, z_hi,
+            ))
+    return {p: blocks[p].combine() for p in (0, 1, 2)}
 
 
 def _magnet_disc(
@@ -158,6 +235,10 @@ def build_sssr(cfg: AFPMConfig) -> GeometryBundle:
     mb = pv.MultiBlock()
     mb["stator_yoke"] = disc_annulus(R_in, R_out + 0.005, z_yoke_lo, z_yoke_hi)
     mb["stator_teeth"] = _stator_teeth(cfg, z_tooth_lo, z_tooth_hi)
+    phases = _coil_windings_by_phase(cfg, z_tooth_lo, z_tooth_hi, in_slots=True)
+    mb["windings_A"] = phases[0]
+    mb["windings_B"] = phases[1]
+    mb["windings_C"] = phases[2]
     mag_n, mag_s = _magnet_disc(cfg, z_mag_lo, z_mag_hi)
     mb["magnets_N"] = mag_n
     mb["magnets_S"] = mag_s
@@ -189,6 +270,14 @@ def build_yasa(cfg: AFPMConfig) -> GeometryBundle:
     mb = pv.MultiBlock()
     mb["stator_teeth_top"] = _stator_teeth(cfg, z_top_lo, z_top_hi)
     mb["stator_teeth_bot"] = _stator_teeth(cfg, z_bot_lo, z_bot_hi)
+    top_phases = _coil_windings_by_phase(cfg, z_top_lo, z_top_hi, in_slots=True)
+    bot_phases = _coil_windings_by_phase(cfg, z_bot_lo, z_bot_hi, in_slots=True)
+    mb["windings_top_A"] = top_phases[0]
+    mb["windings_top_B"] = top_phases[1]
+    mb["windings_top_C"] = top_phases[2]
+    mb["windings_bot_A"] = bot_phases[0]
+    mb["windings_bot_B"] = bot_phases[1]
+    mb["windings_bot_C"] = bot_phases[2]
     # Visual retaining frames stand in for the (real) potting / housing.
     mb["stator_frame_top"] = disc_annulus(R_out + 0.005, R_out + 0.012, z_top_lo, z_top_hi)
     mb["stator_frame_bot"] = disc_annulus(R_out + 0.005, R_out + 0.012, z_bot_lo, z_bot_hi)
@@ -235,6 +324,16 @@ def build_torus_ns(cfg: AFPMConfig) -> GeometryBundle:
     mb["stator_yoke"] = disc_annulus(R_in, R_out + 0.005, z_yoke_lo, z_yoke_hi)
     mb["stator_teeth_top"] = _stator_teeth(cfg, z_top_tooth_lo, z_top_tooth_hi)
     mb["stator_teeth_bot"] = _stator_teeth(cfg, z_bot_tooth_lo, z_bot_tooth_hi)
+    top_phases = _coil_windings_by_phase(
+        cfg, z_top_tooth_lo, z_top_tooth_hi, in_slots=True)
+    bot_phases = _coil_windings_by_phase(
+        cfg, z_bot_tooth_lo, z_bot_tooth_hi, in_slots=True)
+    mb["windings_top_A"] = top_phases[0]
+    mb["windings_top_B"] = top_phases[1]
+    mb["windings_top_C"] = top_phases[2]
+    mb["windings_bot_A"] = bot_phases[0]
+    mb["windings_bot_B"] = bot_phases[1]
+    mb["windings_bot_C"] = bot_phases[2]
 
     mag_t_n, mag_t_s = _magnet_disc(cfg, z_mag_top_lo, z_mag_top_hi)
     mb["magnets_top_N"] = mag_t_n
@@ -298,7 +397,10 @@ def build_coreless(cfg: AFPMConfig) -> GeometryBundle:
     z_back_bot_lo = z_mag_bot_lo - cfg.h_rotor_back
 
     mb = pv.MultiBlock()
-    mb["windings"] = _winding_bundles(cfg, z_win_lo, z_win_hi)
+    phases = _coil_windings_by_phase(cfg, z_win_lo, z_win_hi, in_slots=False)
+    mb["windings_A"] = phases[0]
+    mb["windings_B"] = phases[1]
+    mb["windings_C"] = phases[2]
 
     mag_t_n, mag_t_s = _magnet_disc(cfg, z_mag_top_lo, z_mag_top_hi)
     mb["magnets_top_N"] = mag_t_n

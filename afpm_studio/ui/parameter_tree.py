@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QStyledItemDelegate,
+    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
 
 from ..geometry import AFPMConfig, Topology
 from ..units import Quantity
+from .winding_designer import WindingDesignerWidget
 
 
 @dataclass(slots=True)
@@ -92,19 +94,10 @@ def _schema() -> list[ParamDef]:
                 ParamDef("Body height h_s1", 18.0, "mm", "Slot body height."),
             ],
         ),
-        ParamDef(
-            "Winding",
-            0,
-            "-",
-            "Winding layout and conductor description.",
-            children=[
-                ParamDef("Turns per coil N_c", 24, "-", "Series turns per coil."),
-                ParamDef("Parallel paths a", 2, "-", "Parallel current paths."),
-                ParamDef("Layers", 2, "-", "1 = single layer, 2 = double layer."),
-                ParamDef("End-turn extension", 18.0, "mm", "Axial end-turn projection."),
-                ParamDef("Fill factor k_cu", 0.45, "-", "Slot fill factor."),
-            ],
-        ),
+        # NOTE: the Winding group used to live here. It moved to the
+        # "Winding" tab (WindingDesignerWidget) so users get a richer
+        # editor with wire-type-dependent controls and live ballpark
+        # read-outs.
         ParamDef(
             "Magnet",
             0,
@@ -115,8 +108,24 @@ def _schema() -> list[ParamDef]:
                 ParamDef("Mu_r", 1.05, "-", "Recoil relative permeability."),
                 ParamDef("alpha_Br", -0.0012, "1/K", "Br temperature coefficient."),
                 ParamDef("Skew angle", 0.0, "deg", "Mechanical magnet skew."),
-                ParamDef("lambda_PM", 0.08, "Wb", "PM flux linkage (per phase, peak)."),
-                ParamDef("T_cog amplitude", 0.05, "Nm", "Peak cogging torque (open-circuit)."),
+                ParamDef("lambda_PM", 0.08, "Wb",
+                         "PM peak fundamental phase flux linkage. When "
+                         "the Auto-derive λ_PM toggle is ON (default), "
+                         "this value is overwritten on every geometry "
+                         "edit using Pyrhönen 7.66 + Carter k_C ≈ 1.05 "
+                         "from B_r, h_m, g, alpha_p, turns and k_w."),
+                ParamDef("Auto-derive λ_PM", 1.0, "-",
+                         "1 = compute λ_PM from geometry on every edit "
+                         "(recommended). 0 = honour the user-entered "
+                         "λ_PM value above (calibration mode)."),
+                ParamDef("Cogging scale K_cog", 0.1, "-",
+                         "Multiplier on the geometry-derived cogging amplitude "
+                         "(Zhu-Howe). The closed-form is correct in scaling "
+                         "but ~10x optimistic in absolute level; 0.1 is a "
+                         "starting point calibrated against typical NdFeB AFPM "
+                         "cogging (~1-3 % of rated torque). Tune to match a "
+                         "measured FFT without changing the alpha_p / Q_s / g "
+                         "dependencies."),
                 ParamDef("h6 ratio", 0.04, "-", "6th harmonic / mean torque ratio."),
                 ParamDef("h12 ratio", 0.015, "-", "12th harmonic / mean torque ratio."),
             ],
@@ -210,6 +219,8 @@ class ParameterTreeDock(QDockWidget):
 
     parameter_changed = Signal(str, float)
     topology_changed = Signal(object)  # carries Topology enum
+    winding_changed = Signal(object)   # carries AFPMConfig from the Winding tab
+    winding_applied = Signal(object)   # explicit Apply: cfg ready for 3D + engine
 
     # User-facing labels for the topology combo. Order = combo display order.
     _TOPOLOGY_LABELS: dict[Topology, str] = {
@@ -224,13 +235,19 @@ class ParameterTreeDock(QDockWidget):
         super().__init__("Parameters", parent)
         self.setObjectName("ParameterTreeDock")
         self.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        # Wide enough that parameter names like "Cogging scale K_cog" /
+        # "Outer diameter D_o" / "Coolant inlet temperature" don't truncate
+        # under the default Stretch sizing of the Parameter column.
+        self.setMinimumWidth(380)
 
-        host = QWidget(self)
-        outer = QVBoxLayout(host)
+        tabs = QTabWidget(self)
+
+        # ----- "General" tab: topology selector + parameter tree -----------
+        general = QWidget(tabs)
+        outer = QVBoxLayout(general)
         outer.setContentsMargins(4, 4, 4, 4)
         outer.setSpacing(4)
 
-        # ----- topology selector -------------------------------------------
         topo_row = QHBoxLayout()
         topo_row.addWidget(QLabel("Topology:"))
         self._topo_combo = QComboBox()
@@ -240,7 +257,6 @@ class ParameterTreeDock(QDockWidget):
         topo_row.addWidget(self._topo_combo, 1)
         outer.addLayout(topo_row)
 
-        # ----- parameter tree ----------------------------------------------
         self._tree = QTreeWidget()
         self._tree.setColumnCount(3)
         self._tree.setHeaderLabels(["Parameter", "Value", "Unit"])
@@ -260,8 +276,15 @@ class ParameterTreeDock(QDockWidget):
         self._tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self._tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         outer.addWidget(self._tree, 1)
+        tabs.addTab(general, "General")
 
-        self.setWidget(host)
+        # ----- "Winding" tab: stator winding designer ----------------------
+        self._winding_designer = WindingDesignerWidget(tabs)
+        self._winding_designer.winding_changed.connect(self.winding_changed)
+        self._winding_designer.winding_applied.connect(self.winding_applied)
+        tabs.addTab(self._winding_designer, "Winding")
+
+        self.setWidget(tabs)
 
         self._suspend_signals = False
         self._tree.itemChanged.connect(self._on_item_changed)
@@ -443,13 +466,44 @@ class ParameterTreeDock(QDockWidget):
         finally:
             self._topo_combo.blockSignals(False)
 
+    def set_lambda_pm_display(self, lam_pm_wb: float) -> None:
+        """Push *lam_pm_wb* (SI) into the ``Magnet/lambda_PM`` leaf
+        without firing :sig:`parameter_changed`.
+
+        Used by MainWindow to reflect the engine's derived ``λ_PM`` (from
+        :func:`afpm_studio.sim.flux_linkage.estimate_lambda_pm`) back to
+        the user-facing tree so the displayed value stays consistent with
+        the live plant. No-op if the leaf isn't found."""
+        target_path = "Magnet/lambda_PM"
+
+        def walk(item: QTreeWidgetItem, parts: list[str]) -> bool:
+            for i in range(item.childCount()):
+                ch = item.child(i)
+                ch_parts = [*parts, ch.text(0)]
+                full = "/".join(ch_parts)
+                entry: ParamDef | None = ch.data(1, Qt.ItemDataRole.UserRole)
+                if entry is not None and full == target_path:
+                    self._suspend_signals = True
+                    try:
+                        ch.setText(1, f"{lam_pm_wb:.6g}")
+                        entry.default_user = lam_pm_wb
+                    finally:
+                        self._suspend_signals = False
+                    return True
+                if walk(ch, ch_parts):
+                    return True
+            return False
+
+        walk(self._tree.invisibleRootItem(), [])
+
     # ---------------------------------------------------------------------------
     # AFPMConfig <-> tree bridge
     # ---------------------------------------------------------------------------
     def current_afpm_config(self) -> AFPMConfig:
-        """Build an :class:`AFPMConfig` from the current tree + combo state."""
+        """Build an :class:`AFPMConfig` from the current tree + combo + winding tab."""
         params = self.current_engine_params()
         geom = self.current_geom_params()
+        w = self._winding_designer.current_config()
         return AFPMConfig(
             topology=self.current_topology(),
             D_o=geom.get("D_o", 0.240),
@@ -466,6 +520,19 @@ class ParameterTreeDock(QDockWidget):
             tooth_fill=geom.get("tooth_fill", 0.55),
             Br=params.get("Magnet/Br at 20 degC", 1.32),
             lambda_PM=params.get("Magnet/lambda_PM", 0.08),
+            wire_type=w.wire_type,
+            winding_pattern=w.winding_pattern,
+            turns_per_coil=w.turns_per_coil,
+            parallel_paths=w.parallel_paths,
+            layers=w.layers,
+            n_coil_splits=w.n_coil_splits,
+            fill_factor=w.fill_factor,
+            end_turn_extension=w.end_turn_extension,
+            wire_diameter=w.wire_diameter,
+            n_strands=w.n_strands,
+            strand_diameter=w.strand_diameter,
+            wire_width=w.wire_width,
+            wire_height=w.wire_height,
         )
 
     def load_config(self, cfg: AFPMConfig) -> None:
@@ -513,3 +580,5 @@ class ParameterTreeDock(QDockWidget):
             walk(self._tree.invisibleRootItem())
         finally:
             self._suspend_signals = False
+        # Also push winding-related fields into the designer tab.
+        self._winding_designer.load_config(cfg)

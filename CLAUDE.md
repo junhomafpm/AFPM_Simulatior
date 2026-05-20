@@ -12,14 +12,26 @@
 **AFPM-Studio** — Python + PySide6 + PyVista 기반의 **축방향 자속 영구자석(AFPM) 모터 실시간 3D 시뮬레이터** 데스크톱 앱.
 MATLAB/Simulink + Simscape Electrical + PDE Toolbox 수준의 EM + 열 + 기계 결합 해석을 단일 실행 파일로 제공하는 것이 최종 목표.
 
-## 2. 현재 진행 상태 (2026-05-15 기준)
+## 2. 현재 진행 상태 (2026-05-16 기준)
 
-- **Step 1/10 완료** — Qt + PyVista UI 스캐폴드.
-- **Step 1 이후 추가된 인터랙션**:
-  - 파라미터 트리 **편집 가능** (Value 열 더블클릭 / F2). 숫자 검증 + 자동 롤백.
-  - 지오메트리 파라미터 편집 시 3D 뷰포트 **즉시 재생성**.
-  - 로터 **회전 애니메이션** (시각화 전용, 120 rpm, Run/Pause/Stop 메뉴 연동). 실제 물리 회전 아님.
-- Step 2 ~ 10 (지오메트리 빌더 / Bezier 슬롯 / FEM / 회로 / 손실 / 열 / 실시간 루프 / 검증 / 패키징): **미구현**, 서브패키지에 docstring 명세만 존재.
+- **Step 1 완료** — Qt + PyVista UI 스캐폴드 + 편집 가능 파라미터 트리.
+- **Step 1.7 / 1.8 완료** — `PhysicsEngine`이 자체 `QThread`에서 10 kHz sub-step
+  으로 돌면서 FOC 외부 토크 PI + 동기좌표계 고조파(6·12차) 리플 보상기를
+  구동. 분석 토크 플랜트(`AnalyticalAFPM`) + 강체 로터(`RotorMechanical`)와
+  결합. 시그널은 `state_changed`로 UI(33 ms tick)에 큐드 전달.
+- **Step 2 완료** — 파라메트릭 `AFPMConfig` + 5 토폴로지 빌더(SSSR / YASA /
+  TORUS-NS / TORUS-NN / CORELESS) + JSON 프리셋(`data/presets/*.json`) +
+  토폴로지 콤보 / 뷰포트 즉시 재생성.
+- **코깅 토크 (지오메트리 유도)** — `sim/cogging.py`가 Zhu-Howe (2000) 식으로
+  `α_p / Q_s / g / h_m / B_r` 조합에서 1·2차 코깅 진폭을 닫힌 형태로 계산.
+  파라미터 트리는 `Magnet/Cogging scale K_cog` 보정 승수만 노출하고,
+  지오메트리/`B_r` 편집 시 `engine.apply_geometry(cfg)`가 새 진폭을 라이브로
+  반영. Step 4 FEM open-circuit sweep으로 대체될 예정.
+- **PyInstaller 패키징** — `build_exe.py` --onefile (2.9 GB → 207 MB),
+  `--windowed`에서 `sys.stderr=None` 가드 (커밋 `16dbcab`).
+- Step 3 / 4 / 5 / 7 / 9 / 10 (Bezier 슬롯 / 축대칭 FEM / Maxwell stress 2.5D /
+  손실+열 / 드라이브 사이클 / 검증 스위트): **미구현**, 해당 서브패키지에
+  docstring 명세만 존재.
 
 ## 3. 빌드된 환경
 
@@ -87,12 +99,12 @@ c:\Users\user\AFPM_CLD\
 
 | Step | 범위 | 상태 |
 |---|---|---|
-| 1 | 스캐폴드 + Qt/PyVista 셸 | **DONE** (+ 편집/회전 추가) |
-| 2 | 파라메트릭 AFPM 지오메트리 + 토폴로지(SSSR/TORUS-NS/TORUS-NN/YASA/coreless) | TODO |
+| 1 | 스캐폴드 + Qt/PyVista 셸 | **DONE** (+ 편집/회전, 코깅 클로즈드폼) |
+| 2 | 파라메트릭 AFPM 지오메트리 + 토폴로지(SSSR/TORUS-NS/TORUS-NN/YASA/coreless) | **DONE** |
 | 3 | Bezier 슬롯 에디터 + 증분 리메시 | TODO |
 | 4 | 축대칭 자기정역학 FEM (`scikit-fem`) — magpylib 대비 1 % (case A) | TODO |
 | 5 | 2.5D 슬롯 stitching + Maxwell 응력 (Aydin 2004 case B) | TODO |
-| 6 | dq 회로 + PI 제어기 + SVPWM 인버터 (FOC 기본) | TODO |
+| 6 | dq 회로 + PI 제어기 + SVPWM 인버터 (FOC 기본) | **PARTIAL** (FOC 외부 PI + 동기좌표계 리플 보상기, dq 인덕턴스/SVPWM 미구현) |
 | 7 | 손실 (Bertotti, AC copper) + LPTN 열 (Mellor 1991 case D) | TODO |
 | 8 | 실시간 3-스레드 루프 + 라이브 필드 오버레이 + 프로브 | TODO |
 | 9 | 드라이브 사이클 + DOE/Sobol 스윕 + 효율 맵 | TODO |

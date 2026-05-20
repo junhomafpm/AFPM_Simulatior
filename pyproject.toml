@@ -109,4 +109,5 @@ markers = [
     "slow: marks tests as slow (deselect with -m 'not slow')",
     "validation: validation-suite tests (cases A-E)",
     "gui: requires display / Qt event loop",
+    "fem: magpylib + image-method FEM cross-checks (each call ~10-60 s)",
 ]

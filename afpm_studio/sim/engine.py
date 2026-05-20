@@ -39,10 +39,15 @@ rendering and parameter editing.
 * **Parameter setters** (UI -> engine state): plain attribute writes.
   CPython's GIL makes scalar (int / float / bool) writes atomic, which
   is enough for the runtime knobs the engine exposes. Multi-variable
-  updates (e.g. :meth:`set_pole_pairs` triggers :meth:`_refresh_cogging_order`)
-  may produce a one-tick inconsistency window that the controller self-
-  corrects on the next sample -- acceptable for engineering
+  updates (e.g. :meth:`set_pole_pairs` triggers
+  :meth:`_refresh_cogging_order` and :meth:`_refresh_cogging_amps`)
+  may produce a one-tick inconsistency window that the controller
+  self-corrects on the next sample -- acceptable for engineering
   visualisation.
+* **Geometry-derived state** (cogging amplitudes, ``N_lcm``,
+  ``lambda_PM``): pushed by :meth:`apply_geometry`. Called by the UI
+  whenever an :class:`AFPMConfig` field that feeds the closed-form
+  cogging model is edited (see :mod:`afpm_studio.sim.cogging`).
 * **Shutdown**: :meth:`shutdown` must be called from the main thread
   before app exit. It stops the timer, quits the worker event loop,
   and joins the thread.
@@ -66,9 +71,20 @@ from afpm_studio.circuit.controller.foc import (
     RippleCompensator,
     TorqueLoop,
 )
+from afpm_studio.geometry import AFPMConfig
 
+from .cogging import cogging_amplitudes
+from .dq_inductance import dq_inductances
+from .flux_linkage import (
+    airgap_flux_density_peak,
+    estimate_lambda_pm,
+    series_turns_per_phase,
+)
+from .losses import compute_losses, efficiency
 from .mechanical import RotorMechanical
+from .thermal import LPTN4, ThermalState, build_lptn, step_lptn, steady_state
 from .torque_model import AnalyticalAFPM
+from .winding_factor import winding_factor
 
 # Physics sub-step. 10 kHz is comfortable for the analytical plant and
 # leaves headroom for Step 5's FEM (which will be batched at a much
@@ -94,6 +110,20 @@ class PhysicsEngine(QObject):
     """
 
     state_changed = Signal(float, float, float, float, float, float)
+    # Extended diagnostic signal: emits at the same UI tick rate but
+    # carries the loss + efficiency + thermal channels. UI receivers
+    # can subscribe selectively (scope panel, status bar).
+    diagnostics_changed = Signal(
+        float,  # P_copper [W]
+        float,  # P_iron [W]
+        float,  # P_magnet [W]
+        float,  # efficiency [0..1]
+        float,  # T_winding [°C]
+        float,  # T_iron [°C]
+        float,  # T_magnet [°C]
+        float,  # L_d_total [H]
+        float,  # L_q_total [H]
+    )
 
     # Internal control signals -- emit from any thread, slots dispatched
     # via Qt.AutoConnection (queued cross-thread).
@@ -131,6 +161,36 @@ class PhysicsEngine(QObject):
         self._iq: float = 0.0
         self._T_em: float = 0.0
         self._T_ref: float = 0.5  # default operating torque [N.m]
+
+        # Cogging derived from geometry. _last_cfg starts None so that
+        # tests using the bare engine see *no* cogging until they pass a
+        # config; the UI seeds it via apply_geometry() at startup.
+        self._K_cog: float = 1.0
+        self._last_cfg: AFPMConfig | None = None
+        self._slot_count_cached: int = 24
+        # When True (default), apply_geometry() overwrites the plant's
+        # lambda_pm with the geometry-derived estimate from
+        # :func:`afpm_studio.sim.flux_linkage.estimate_lambda_pm`. Toggle
+        # off (via :meth:`set_auto_lambda_pm`) to honour the user's
+        # manual ``cfg.lambda_PM`` instead -- useful when calibrating
+        # the analytical model against a measured machine.
+        self._auto_lambda_pm: bool = True
+
+        # Loss + thermal + dq state. All derived from cfg on
+        # apply_geometry(); refreshed each physics sub-step.
+        self._R_ph_20: float = 0.0
+        self._B_g_peak: float = 0.0
+        self._L_d_total: float = 0.0
+        self._L_q_total: float = 0.0
+        self._lptn: LPTN4 | None = None
+        self._thermal: ThermalState = ThermalState(
+            T_winding=25.0, T_iron=25.0, T_magnet=25.0, T_ambient=25.0,
+        )
+        # Most-recent loss snapshot (refreshed in step_for).
+        self._P_copper: float = 0.0
+        self._P_iron: float = 0.0
+        self._P_magnet: float = 0.0
+        self._eta: float = 0.0
 
         self._running: bool = False
         self._timer: QTimer | None = None
@@ -226,17 +286,112 @@ class PhysicsEngine(QObject):
         if new_p != self._model.p:
             self._model.p = new_p
             self._refresh_cogging_order()
+            self._refresh_cogging_amps()
 
     def set_slot_count(self, Q_s: float) -> None:
-        # Q_s influences only the cogging order N_lcm.
         self._slot_count_cached = max(3, int(round(Q_s)))
         self._refresh_cogging_order()
+        self._refresh_cogging_amps()
 
     def set_lambda_pm(self, lam: float) -> None:
+        """Manual override. If auto-derive is ON the next apply_geometry
+        will recompute from cfg and discard this value."""
         self._model.lambda_pm = max(0.0, float(lam))
 
-    def set_cogging_amp(self, T_cog: float) -> None:
-        self._model.T_cog_amp = float(T_cog)
+    def set_ambient_temperature(self, T_C: float) -> None:
+        """Update the LPTN ambient temperature [°C]."""
+        self._thermal.T_ambient = float(T_C)
+
+    def thermal_state(self) -> ThermalState:
+        """Snapshot of the live winding / iron / magnet temperatures."""
+        return self._thermal
+
+    def loss_snapshot(self) -> tuple[float, float, float, float]:
+        """(P_copper, P_iron, P_magnet, efficiency) at the last tick."""
+        return self._P_copper, self._P_iron, self._P_magnet, self._eta
+
+    def set_auto_lambda_pm(self, on: bool) -> None:
+        """Toggle geometry-derived ``lambda_pm`` recompute on every
+        :meth:`apply_geometry` call. Re-applies immediately if a cfg
+        is cached so the engine state lines up with the new mode."""
+        self._auto_lambda_pm = bool(on)
+        if self._last_cfg is not None:
+            self.apply_geometry(self._last_cfg)
+
+    def set_cogging_scale(self, K_cog: float) -> None:
+        """Update the cogging calibration multiplier and re-apply geometry."""
+        self._K_cog = max(0.0, float(K_cog))
+        if self._last_cfg is not None:
+            self.apply_geometry(self._last_cfg)
+
+    def apply_geometry(self, cfg: AFPMConfig) -> None:
+        """Push a fresh :class:`AFPMConfig` into the runtime plant.
+
+        Geometry-driven derived quantities -- specifically the cogging
+        harmonic amplitudes and the cogging order ``N_lcm`` -- are
+        recomputed here so that slot/pole/airgap/magnet edits in the UI
+        produce a *physically* different ripple, not just a relabel.
+        Pole count, slot count and ``lambda_PM`` are also re-seeded.
+        """
+        self._last_cfg = cfg
+        self._slot_count_cached = max(3, int(cfg.Q_s))
+        self._model.p = max(1, int(cfg.p_pairs))
+        # lambda_PM source: geometry-derived (Pyrhönen 7.66 + Carter)
+        # unless the user explicitly switched to manual via
+        # :meth:`set_auto_lambda_pm(False)`.
+        if self._auto_lambda_pm:
+            self._model.lambda_pm = estimate_lambda_pm(cfg)
+        else:
+            self._model.lambda_pm = max(0.0, float(cfg.lambda_PM))
+        self._model.k_w = winding_factor(cfg)
+        self._refresh_cogging_order()
+
+        # ----- Adaptive outer torque-PI gain scheduling --------------------
+        # Plant gain Kt scales with (splits+1) × λ_PM × k_w. The fixed
+        # Kp=0.5, Ki=100 tuning from the default YASA at splits=0 makes
+        # the loop unstable when splits=N drives Kt by (N+1)×. Re-tune
+        # to keep the closed-loop bandwidth roughly constant: scale gains
+        # inversely with Kt so loop-gain = Kp·Kt remains ≈ 0.5.
+        Kt_now = max(1.0e-6, self._model.Kt)
+        target_loop_gain = 0.5  # original Kp(0.5) × Kt(default ≈ 1.0)
+        new_Kp = target_loop_gain / Kt_now
+        # Ki scales with Kp to keep the integrator time constant fixed.
+        new_Ki = new_Kp * 200.0  # τ_i = 5 ms (Kp/Ki). Tight but stable.
+        self._loop.torque_pi.Kp = new_Kp
+        self._loop.torque_pi.Ki = new_Ki
+
+        # ----- dq inductances, losses prep, thermal LPTN refresh -----
+        # Per-phase DC resistance at 20 °C, derived from the same
+        # analytical conductor model used by the Winding tab.
+        try:
+            from afpm_studio.ui.winding_designer import (
+                _conductor_area, _mean_turn_length, phase_dc_resistance,
+            )
+            A_cu = _conductor_area(cfg)
+            l_mt = _mean_turn_length(cfg)
+            self._R_ph_20 = phase_dc_resistance(cfg, A_cu, l_mt)
+        except Exception:  # noqa: BLE001
+            self._R_ph_20 = 0.0
+        self._B_g_peak = airgap_flux_density_peak(cfg)
+        dq = dq_inductances(cfg)
+        self._L_d_total = dq.L_d_total
+        self._L_q_total = dq.L_q_total
+        # Rebuild LPTN every apply_geometry so iron mass / surface areas
+        # follow the user's edits.
+        self._lptn = build_lptn(cfg)
+        # Re-seed thermal state at steady-state for the new geometry
+        # at the *current* operating point (zero loss assumption is OK
+        # at startup; the transient ODE will converge during Run).
+        self._thermal = ThermalState(
+            T_winding=25.0, T_iron=25.0, T_magnet=25.0,
+            T_ambient=self._thermal.T_ambient,
+        )
+        try:
+            T1, T2 = cogging_amplitudes(cfg, K_cog=self._K_cog)
+        except (ValueError, ZeroDivisionError):
+            T1, T2 = 0.0, 0.0
+        self._model.T_cog_amp = T1
+        self._model.T_cog_amp2 = T2
 
     def set_h6_ratio(self, a6: float) -> None:
         self._model.h6_ratio = float(a6)
@@ -252,7 +407,13 @@ class PhysicsEngine(QObject):
     # Pure stepper (callable from any thread, synchronous)
     # ------------------------------------------------------------------
     def step_for(self, dt_target: float) -> None:
-        """Advance physics by *dt_target* seconds, sub-stepping at DT_PHYS."""
+        """Advance physics by *dt_target* seconds, sub-stepping at DT_PHYS.
+
+        After the inner loop we evaluate the loss + thermal models
+        once on the average operating point. Thermal time-constants
+        are O(10–10³ s) so a 33 ms outer-tick step is far below the
+        slowest mode and forward Euler is comfortable.
+        """
         n_sub = max(1, int(round(dt_target / DT_PHYS)))
         sub_dt = dt_target / n_sub
         for _ in range(n_sub):
@@ -266,15 +427,58 @@ class PhysicsEngine(QObject):
             self._t += sub_dt
         self._T_em = T_em
 
+        # ----- losses + thermal (cheap, once per outer tick) -----
+        if self._lptn is not None and self._last_cfg is not None:
+            losses = compute_losses(
+                self._last_cfg,
+                iq=self._iq, omega_m=self._omega,
+                R_ph_20=self._R_ph_20, B_g_peak=self._B_g_peak,
+                T_winding_C=self._thermal.T_winding,
+            )
+            self._P_copper = losses.P_copper
+            self._P_iron = losses.P_iron
+            self._P_magnet = losses.P_magnet
+            self._eta = efficiency(self._T_em, self._omega, losses.P_total)
+            # Integrate LPTN. Use the outer-tick dt directly -- thermal
+            # time constants are seconds, not microseconds.
+            step_lptn(
+                self._thermal, self._lptn,
+                Q_w=losses.P_copper, Q_i=losses.P_iron, Q_m=losses.P_magnet,
+                dt=dt_target,
+            )
+
     # ------------------------------------------------------------------
     # Internal -- slots run on the engine's thread
     # ------------------------------------------------------------------
-    _slot_count_cached: int = 24
-
     def _refresh_cogging_order(self) -> None:
         self._model.N_lcm = math.lcm(
             self._slot_count_cached, 2 * self._model.p
         )
+
+    def _refresh_cogging_amps(self) -> None:
+        """Recompute cogging amplitudes + winding factor from the cached cfg.
+
+        Called by the pole-pair / slot-count setters so that an isolated
+        edit of Q_s or p still produces a new ripple amplitude (not just
+        a new ripple *order*) **and** a refreshed ``k_w`` -- otherwise
+        the torque-per-amp would lag the geometry change by one cfg.
+        """
+        if self._last_cfg is None:
+            return
+        cfg = AFPMConfig.from_dict(
+            {**self._last_cfg.to_dict(),
+             "p_pairs": int(self._model.p),
+             "Q_s": int(self._slot_count_cached)}
+        )
+        # Re-cache so subsequent edits compose correctly.
+        self._last_cfg = cfg
+        self._model.k_w = winding_factor(cfg)
+        try:
+            T1, T2 = cogging_amplitudes(cfg, K_cog=self._K_cog)
+        except (ValueError, ZeroDivisionError):
+            return
+        self._model.T_cog_amp = T1
+        self._model.T_cog_amp2 = T2
 
     @Slot()
     def _on_thread_started(self) -> None:
@@ -309,4 +513,10 @@ class PhysicsEngine(QObject):
         self.state_changed.emit(
             self._t, self._theta_m, self._omega,
             self._T_em, self._iq, self._T_ref,
+        )
+        self.diagnostics_changed.emit(
+            self._P_copper, self._P_iron, self._P_magnet, self._eta,
+            self._thermal.T_winding, self._thermal.T_iron,
+            self._thermal.T_magnet,
+            self._L_d_total, self._L_q_total,
         )

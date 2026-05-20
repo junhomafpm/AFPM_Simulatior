@@ -191,3 +191,61 @@ def test_threaded_engine_shutdown_is_idempotent(qapp) -> None:
     eng.shutdown()
     eng.shutdown()  # must not raise on a dead thread
     assert eng._thread is not None and not eng._thread.isRunning()  # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# Diagnostics integration: losses + thermal + dq inductance
+# ---------------------------------------------------------------------------
+def test_loss_snapshot_populated_after_step(qapp) -> None:
+    from afpm_studio.geometry import AFPMConfig
+
+    eng = PhysicsEngine(threaded=False)
+    eng.apply_geometry(AFPMConfig())
+    eng.set_torque_ref(1.0)
+    eng.set_inertia(0.01)
+    eng.set_viscous(0.05)
+    for _ in range(50):
+        eng.step_for(0.01)  # 50 × 10 ms = 500 ms
+    P_cu, P_fe, P_mag, eta = eng.loss_snapshot()
+    # All loss terms non-negative; eta in [0, 1]
+    assert P_cu >= 0
+    assert P_fe >= 0
+    assert P_mag >= 0
+    assert 0.0 <= eta <= 1.0
+    # Spinning + non-zero torque -> something must dissipate.
+    assert P_cu + P_fe > 0
+
+
+def test_thermal_state_warms_during_run(qapp) -> None:
+    """Running must heat the LPTN above ambient. 60 s is below the
+    thermal time constant (τ_iron > 1000 s for this geometry), so we
+    only check the iron node — its lumped capacitance is largest and
+    rise is the most distinguishable from numerical noise."""
+    from afpm_studio.geometry import AFPMConfig
+
+    eng = PhysicsEngine(threaded=False)
+    eng.apply_geometry(AFPMConfig())
+    eng.set_torque_ref(2.0)
+    eng.set_inertia(0.01)
+    eng.set_viscous(0.05)
+    # Forward 60 s of physics in 33 ms outer-tick chunks.
+    for _ in range(int(60 / 0.033)):
+        eng.step_for(0.033)
+    state = eng.thermal_state()
+    # Iron node receives both iron loss and conducted winding heat;
+    # it should rise visibly even on this short timescale.
+    assert state.T_iron > state.T_ambient + 0.05
+    # All nodes at least at ambient.
+    assert state.T_winding >= state.T_ambient
+    assert state.T_magnet >= state.T_ambient
+
+
+def test_dq_inductance_populated_from_apply_geometry(qapp) -> None:
+    from afpm_studio.geometry import AFPMConfig
+
+    eng = PhysicsEngine(threaded=False)
+    eng.apply_geometry(AFPMConfig())
+    assert eng._L_d_total > 0  # noqa: SLF001
+    assert eng._L_q_total > 0  # noqa: SLF001
+    # Saliency: L_q >= L_d (default 5 % saliency)
+    assert eng._L_q_total >= eng._L_d_total - 1.0e-9  # noqa: SLF001

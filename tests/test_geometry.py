@@ -37,10 +37,14 @@ def test_sssr_has_expected_components(default_cfg) -> None:
     cfg = AFPMConfig(topology=Topology.SSSR)
     bundle = build_sssr(cfg)
     names = _all_mesh_names(bundle)
-    assert {"stator_yoke", "stator_teeth", "magnets_N", "magnets_S",
+    # Phase-split coil meshes replaced the single "windings" entry.
+    assert {"stator_yoke", "stator_teeth",
+            "windings_A", "windings_B", "windings_C",
+            "magnets_N", "magnets_S",
             "rotor_back", "shaft"} <= names
-    # Rotor list must include the magnets and the back iron + shaft.
     rotors = set(bundle.rotor_actor_names)
+    for ph in ("A", "B", "C"):
+        assert f"windings_{ph}" not in rotors
     assert {"magnets_N", "magnets_S", "rotor_back", "shaft"} <= rotors
 
 
@@ -50,9 +54,14 @@ def test_yasa_has_two_stators_and_no_yoke() -> None:
     names = _all_mesh_names(bundle)
     assert "stator_teeth_top" in names
     assert "stator_teeth_bot" in names
+    # 3-phase split: top_A/B/C and bot_A/B/C
+    for side in ("top", "bot"):
+        for ph in ("A", "B", "C"):
+            assert f"windings_{side}_{ph}" in names
     assert "stator_yoke" not in names  # yokeless
     rotors = set(bundle.rotor_actor_names)
-    assert "stator_teeth_top" not in rotors  # stators don't rotate
+    assert "stator_teeth_top" not in rotors
+    assert "windings_top_A" not in rotors    # windings ride the stator too
     assert "magnets_N" in rotors
 
 
@@ -82,7 +91,9 @@ def test_coreless_has_windings_not_iron_teeth() -> None:
     cfg = AFPMConfig(topology=Topology.CORELESS)
     bundle = build_coreless(cfg)
     names = _all_mesh_names(bundle)
-    assert "windings" in names
+    # Per-phase split coil meshes are present, iron isn't.
+    for ph in ("A", "B", "C"):
+        assert f"windings_{ph}" in names
     assert not any(k.startswith("stator_teeth") for k in names)
     assert not any(k.startswith("stator_yoke") for k in names)
 
@@ -124,3 +135,50 @@ def test_pole_count_change_affects_magnet_mesh_point_count() -> None:
     pts8 = b8.meshes["magnets_N"].n_points + b8.meshes["magnets_S"].n_points
     pts16 = b16.meshes["magnets_N"].n_points + b16.meshes["magnets_S"].n_points
     assert pts16 > 1.8 * pts8
+
+
+# ---------------------------------------------------------------------------
+# Sub-coil splits must reach the 3D mesh.
+# ---------------------------------------------------------------------------
+def test_n_coil_splits_grows_winding_mesh() -> None:
+    """One split should roughly double total per-side coil mesh points."""
+    def _top_total(b) -> int:
+        return sum(b.meshes[f"windings_top_{ph}"].n_points for ph in "ABC")
+
+    b0 = build_yasa(AFPMConfig(topology=Topology.YASA, n_coil_splits=0))
+    b1 = build_yasa(AFPMConfig(topology=Topology.YASA, n_coil_splits=1))
+    b3 = build_yasa(AFPMConfig(topology=Topology.YASA, n_coil_splits=3))
+    p0, p1, p3 = _top_total(b0), _top_total(b1), _top_total(b3)
+    assert p1 > 1.8 * p0
+    assert p3 > 3.5 * p0
+
+
+@pytest.mark.parametrize("topology", [
+    Topology.SSSR, Topology.YASA, Topology.TORUS_NS,
+    Topology.TORUS_NN, Topology.CORELESS,
+])
+def test_every_topology_has_at_least_one_winding_mesh(topology: Topology) -> None:
+    cfg = AFPMConfig(topology=topology)
+    bundle = build_geometry(cfg)
+    names = _all_mesh_names(bundle)
+    # Every topology now exposes per-phase coil meshes (A/B/C).
+    phase_meshes = [n for n in names if "windings" in n
+                    and n.endswith(("_A", "_B", "_C"))]
+    assert phase_meshes, f"{topology}: no per-phase windings mesh"
+
+
+# ---------------------------------------------------------------------------
+# Phase distribution sanity.
+# ---------------------------------------------------------------------------
+def test_phase_distribution_changes_when_q_changes() -> None:
+    """A different Q_s redistributes slots between phases.
+
+    Q=24, p=8  -> q = 0.5  (fractional, concentrated)
+    Q=36, p=6  -> q = 1.0  (integer, distributed)
+    The split between A / B / C mesh sizes must change.
+    """
+    a = build_geometry(AFPMConfig(topology=Topology.SSSR, Q_s=24, p_pairs=8))
+    b = build_geometry(AFPMConfig(topology=Topology.SSSR, Q_s=36, p_pairs=6))
+    a_sig = tuple(a.meshes[f"windings_{ph}"].n_points for ph in "ABC")
+    b_sig = tuple(b.meshes[f"windings_{ph}"].n_points for ph in "ABC")
+    assert a_sig != b_sig
